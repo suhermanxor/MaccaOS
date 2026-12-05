@@ -1,0 +1,21 @@
+[package]
+name = "maccaos"
+version = "0.1.0"
+edition = "2021"
+description = "MaccaOS - OS mainan berbasis Rust"
+
+[workspace]
+members = ["kernel"]
+
+[dependencies]
+
+[build-dependencies]
+kernel = { path = "kernel", artifact = "bin", target = "x86_64-unknown-none" }
+bootloader = "0.11"
+
+# Tanpa optimasi, loop gambar piksel sangat lambat di QEMU
+[profile.dev]
+opt-level = 3
+
+[profile.dev.build-override]
+opt-level = 3
