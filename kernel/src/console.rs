@@ -72,8 +72,6 @@ pub struct Console {
 }
 
 static CONSOLE: Mutex<Option<Console>> = Mutex::new(None);
-/// Kalau terisi, print!/println! masuk ke sini (bukan ke layar). Dipakai jendela Terminal.
-static CAPTURE: Mutex<Option<String>> = Mutex::new(None);
 
 impl Console {
     fn put(&mut self, x: usize, y: usize, c: Rgb) {
@@ -323,12 +321,16 @@ pub fn init(buf: &'static mut [u8], info: FrameBufferInfo) {
 /// Interrupt dimatikan selama lock dipegang, supaya handler tidak deadlock.
 pub fn _print(args: fmt::Arguments) {
     without_interrupts(|| {
-        if let Some(buf) = CAPTURE.lock().as_mut() {
-            let _ = buf.write_fmt(args);
+        // Tugas yang menangkap output (Terminal GUI) tidak menyentuh layar.
+        if crate::sched::capture_append(args) {
             return;
         }
-        if let Some(c) = CONSOLE.lock().as_mut() {
-            let _ = c.write_fmt(args);
+        // Tugas latar belakang tidak boleh menunggu lock layar (bisa sedang dipinjam GUI): buang saja.
+        let guard = if crate::sched::current_id() == 0 { Some(CONSOLE.lock()) } else { CONSOLE.try_lock() };
+        if let Some(mut g) = guard {
+            if let Some(c) = g.as_mut() {
+                let _ = c.write_fmt(args);
+            }
         }
     });
 }
@@ -337,11 +339,14 @@ pub fn set_color(color: Rgb) {
     without_interrupts(|| {
         // Saat output ditangkap (Terminal GUI), layar teks sedang dipinjam GUI: jangan
         // sentuh CONSOLE (akan deadlock), dan warna memang tidak berlaku di sana.
-        if CAPTURE.lock().is_some() {
+        if crate::sched::capturing() {
             return;
         }
-        if let Some(c) = CONSOLE.lock().as_mut() {
-            c.color = color;
+        let guard = if crate::sched::current_id() == 0 { Some(CONSOLE.lock()) } else { CONSOLE.try_lock() };
+        if let Some(mut g) = guard {
+            if let Some(c) = g.as_mut() {
+                c.color = color;
+            }
         }
     });
 }
@@ -439,22 +444,10 @@ pub fn mark_cell(col: usize, row: usize, color: Rgb) {
     });
 }
 
-/// Mulai menangkap output print!/println! ke string (bukan ke layar).
-pub fn capture_begin() {
-    without_interrupts(|| *CAPTURE.lock() = Some(String::new()));
-}
-
-/// Hentikan penangkapan dan ambil hasilnya.
-pub fn capture_end() -> String {
-    without_interrupts(|| CAPTURE.lock().take().unwrap_or_default())
-}
-
-/// Dipakai panic handler / exception handler: paksa buka lock dan matikan penangkapan,
-/// supaya pesan error pasti tampil di layar.
+/// Dipakai panic handler / exception handler: paksa buka lock supaya pesan error pasti tampil.
 pub unsafe fn force_unlock() {
     CONSOLE.force_unlock();
-    CAPTURE.force_unlock();
-    *CAPTURE.lock() = None;
+    crate::sched::force_unlock();
 }
 
 // ---------- Tema warna ----------

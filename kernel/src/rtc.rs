@@ -1,8 +1,27 @@
+use core::sync::atomic::{AtomicU8, Ordering};
 use x86_64::instructions::port::Port;
 
-/// Zona waktu tampilan jam: WITA = UTC+8. Ubah dua baris ini untuk zona lain.
-pub const TZ_OFFSET: u8 = 8;
-pub const TZ_NAME: &str = "WITA";
+/// Zona waktu Indonesia: (nama, selisih jam dari UTC).
+pub const ZONES: [(&str, u8); 3] = [("WIB", 7), ("WITA", 8), ("WIT", 9)];
+
+/// Zona aktif (indeks ke ZONES). Default WITA; diganti lewat Pengaturan atau perintah `tz`.
+static TZ_INDEX: AtomicU8 = AtomicU8::new(1);
+
+pub fn tz_index() -> usize {
+    (TZ_INDEX.load(Ordering::Relaxed) as usize).min(ZONES.len() - 1)
+}
+
+pub fn set_tz(i: usize) {
+    TZ_INDEX.store(i.min(ZONES.len() - 1) as u8, Ordering::Relaxed);
+}
+
+pub fn tz_offset() -> u8 {
+    ZONES[tz_index()].1
+}
+
+pub fn tz_name() -> &'static str {
+    ZONES[tz_index()].0
+}
 
 pub struct DateTime {
     pub year: u16,

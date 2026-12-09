@@ -3,19 +3,20 @@
 //! Digambar ke back buffer; hanya bagian yang berubah (dirty rectangle) disalin ke layar.
 
 use crate::allocator::ALLOCATOR;
-use crate::apps::{self, EditorApp, Files, Terminal};
+use crate::apps::{self, EditorApp, Files, TasksApp, Terminal};
 use crate::console::{self, Rgb, MINT, WHITE};
 use crate::cursor::Cursor;
 use crate::fs::FS;
 use crate::gfx::{char_w, Surface};
 use crate::splash::{LOGO, LOGO_H, LOGO_W};
-use crate::{input, mouse, power, rtc, timer};
+use crate::{input, mouse, net, persist, power, rtc, sched, settings, timer};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use bootloader_api::info::FrameBufferInfo;
 use core::sync::atomic::{AtomicU32, Ordering};
+use spin::Mutex;
 
 pub const BODY_BG: Rgb = (14, 24, 26);
 const BG: Rgb = (6, 14, 15);
@@ -35,6 +36,18 @@ pub fn accent() -> Rgb {
 
 pub fn set_accent(c: Rgb) {
     ACCENT.store(((c.0 as u32) << 16) | ((c.1 as u32) << 8) | c.2 as u32, Ordering::Relaxed);
+}
+
+// ---------- clipboard (dipakai bersama oleh semua jendela) ----------
+
+static CLIP: Mutex<String> = Mutex::new(String::new());
+
+pub fn clip_set(s: String) {
+    *CLIP.lock() = s;
+}
+
+pub fn clip_get() -> String {
+    CLIP.lock().clone()
 }
 
 /// Gelapkan warna: n/255 dari terang aslinya.
@@ -113,6 +126,7 @@ pub enum Act {
     Open(String),
     Notice(String),
     Accent(Rgb),
+    Tz(usize),
     Exit(Exit),
 }
 
@@ -121,6 +135,7 @@ pub enum App {
     Files(Files),
     Editor(EditorApp),
     Terminal(Terminal),
+    Tasks(TasksApp),
     Settings,
 }
 
@@ -131,6 +146,8 @@ pub struct Window {
     pub w: i32,
     pub h: i32,
     pub minimized: bool,
+    /// ukuran sebelum dimaksimalkan (Some = sedang maksimal)
+    pub restore: Option<Rect>,
     pub app: App,
 }
 
@@ -139,7 +156,13 @@ impl Window {
         Rect::new(self.x, self.y, self.w, self.h)
     }
     fn title_rect(&self) -> Rect {
-        Rect::new(self.x, self.y, self.w - 56, TITLE_H)
+        Rect::new(self.x, self.y, self.w - 80, TITLE_H)
+    }
+    fn max_rect(&self) -> Rect {
+        Rect::new(self.x + self.w - 74, self.y + 4, 20, 18)
+    }
+    fn grip_rect(&self) -> Rect {
+        Rect::new(self.x + self.w - 16, self.y + self.h - 16, 16, 16)
     }
     fn min_rect(&self) -> Rect {
         Rect::new(self.x + self.w - 50, self.y + 4, 20, 18)
@@ -156,6 +179,7 @@ impl Window {
             App::Files(f) => format!("Berkas  {}", f.path),
             App::Editor(e) => format!("{}{}", e.path, if e.buf.dirty { " *" } else { "" }),
             App::Terminal(t) => format!("Terminal  {}", t.cwd),
+            App::Tasks(_) => String::from("Monitor Tugas"),
             App::Settings => String::from("Pengaturan"),
         }
     }
@@ -201,12 +225,30 @@ struct Drag {
     id: u32,
     ox: i32,
     oy: i32,
+    resize: bool,
+    select: bool,
+    w0: i32,
+    h0: i32,
+    mx0: i32,
+    my0: i32,
+}
+
+/// Ukuran minimum jendela menurut aplikasinya.
+fn min_size(app: &App) -> (i32, i32) {
+    match app {
+        App::Info => (320, 200),
+        App::Files(_) => (380, 260),
+        App::Editor(_) => (320, 200),
+        App::Terminal(_) => (320, 160),
+        App::Tasks(_) => (380, 200),
+        App::Settings => (360, 262),
+    }
 }
 
 fn clock_string() -> String {
     let mut t = rtc::now();
-    t.add_hours(rtc::TZ_OFFSET);
-    format!("{:02}:{:02}:{:02} {}", t.hour, t.minute, t.second, rtc::TZ_NAME)
+    t.add_hours(rtc::tz_offset());
+    format!("{:02}:{:02}:{:02} {}", t.hour, t.minute, t.second, rtc::tz_name())
 }
 
 // ---------- menu mulai + ikon desktop ----------
@@ -216,6 +258,7 @@ enum Item {
     Files,
     Editor,
     Terminal,
+    Tasks,
     Info,
     Settings,
     Shell,
@@ -223,10 +266,11 @@ enum Item {
     Poweroff,
 }
 
-const MENU: [Option<(&str, Item)>; 9] = [
+const MENU: [Option<(&str, Item)>; 10] = [
     Some(("Berkas", Item::Files)),
     Some(("Editor Teks", Item::Editor)),
     Some(("Terminal", Item::Terminal)),
+    Some(("Monitor Tugas", Item::Tasks)),
     Some(("Info Sistem", Item::Info)),
     Some(("Pengaturan", Item::Settings)),
     None,
@@ -259,10 +303,11 @@ fn menu_rows(ui: &Ui) -> Vec<(Rect, Option<(&'static str, Item)>)> {
     out
 }
 
-const ICONS: [(&str, Item); 5] = [
+const ICONS: [(&str, Item); 6] = [
     ("Berkas", Item::Files),
     ("Editor", Item::Editor),
     ("Terminal", Item::Terminal),
+    ("Tugas", Item::Tasks),
     ("Info", Item::Info),
     ("Pengaturan", Item::Settings),
 ];
@@ -317,6 +362,13 @@ fn draw_icon(s: &mut Surface, i: usize, selected: bool) {
             s.fill_i(cx + 4, cy + 8, 40, 32, (10, 16, 18));
             s.text_i(cx + 9, cy + 16, ">_", acc, (10, 16, 18));
         }
+        Item::Tasks => {
+            s.fill_i(cx + 2, cy + 6, 44, 36, scale(acc, 150));
+            s.fill_i(cx + 4, cy + 8, 40, 32, (10, 16, 18));
+            for (k, h) in [14, 24, 8, 18].iter().enumerate() {
+                s.fill_i(cx + 8 + k as i32 * 9, cy + 38 - h, 6, *h, acc);
+            }
+        }
         Item::Info => {
             s.fill_i(cx + 4, cy + 4, 40, 40, scale(acc, 150));
             s.fill_i(cx + 21, cy + 10, 6, 6, WHITE);
@@ -349,6 +401,19 @@ fn draw_frame(s: &mut Surface, w: &Window, active: bool) {
     let m = w.min_rect();
     s.fill_i(m.x0, m.y0, m.w(), m.h(), (70, 86, 86));
     s.text_i(m.x0 + 6, m.y0 - 1, "_", WHITE, (70, 86, 86));
+    let mx = w.max_rect();
+    s.fill_i(mx.x0, mx.y0, mx.w(), mx.h(), (70, 86, 86));
+    let (sx, sy) = (mx.x0 + 5, mx.y0 + 4);
+    s.fill_i(sx, sy, 10, 1, WHITE);
+    s.fill_i(sx, sy + 7, 10, 1, WHITE);
+    s.fill_i(sx, sy, 1, 8, WHITE);
+    s.fill_i(sx + 9, sy, 1, 8, WHITE);
+    if w.restore.is_none() {
+        // pegangan ubah-ukuran di pojok kanan-bawah
+        for (dx, dy) in [(5, 5), (9, 5), (5, 9)] {
+            s.fill_i(w.x + w.w - dx, w.y + w.h - dy, 2, 2, (170, 180, 180));
+        }
+    }
     let c = w.close_rect();
     s.fill_i(c.x0, c.y0, c.w(), c.h(), (150, 60, 60));
     s.text_i(c.x0 + 6, c.y0 + 1, "x", WHITE, (150, 60, 60));
@@ -506,6 +571,30 @@ fn minimize(ui: &mut Ui, i: usize, d: &mut Option<Rect>) {
     mark_taskbar(ui, d);
 }
 
+/// Maksimalkan jendela (isi layar di atas taskbar) atau kembalikan ke ukuran semula.
+fn toggle_max(ui: &mut Ui, i: usize, d: &mut Option<Rect>) {
+    let old = ui.windows[i].rect();
+    let (fw, fh) = (ui.w, ui.h - TB_H);
+    {
+        let w = &mut ui.windows[i];
+        if let Some(r) = w.restore.take() {
+            w.x = r.x0;
+            w.y = r.y0;
+            w.w = r.w();
+            w.h = r.h();
+        } else {
+            w.restore = Some(old);
+            w.x = 0;
+            w.y = 0;
+            w.w = fw;
+            w.h = fh;
+        }
+        apps::fit(w);
+    }
+    mark(d, old);
+    mark(d, ui.windows[i].rect());
+}
+
 fn close_window(ui: &mut Ui, i: usize, d: &mut Option<Rect>) {
     let r = ui.windows[i].rect();
     if let App::Editor(e) = &mut ui.windows[i].app {
@@ -516,6 +605,7 @@ fn close_window(ui: &mut Ui, i: usize, d: &mut Option<Rect>) {
             return;
         }
     }
+    apps::on_close(&ui.windows[i]); // Terminal: batalkan tugas yang masih berjalan
     ui.windows.remove(i);
     mark(d, r);
     mark_focus(ui, d);
@@ -530,7 +620,7 @@ fn spawn(ui: &mut Ui, w: i32, h: i32, app: App, d: &mut Option<Rect>) {
     let y = (30 + n * 30).min((ui.h - TB_H - h).max(0));
     let id = ui.next_id;
     ui.next_id += 1;
-    ui.windows.push(Window { id, x, y, w, h, minimized: false, app });
+    ui.windows.push(Window { id, x, y, w, h, minimized: false, restore: None, app });
     if let Some(r) = old_top {
         mark(d, r);
     }
@@ -557,6 +647,10 @@ fn open_kind(ui: &mut Ui, item: Item, d: &mut Option<Rect>) {
     match item {
         Item::Files => spawn(ui, 480, 360, App::Files(Files::new("/")), d),
         Item::Editor => open_editor(ui, "/home/catatan.txt", d),
+        Item::Tasks => match ui.windows.iter().position(|w| matches!(w.app, App::Tasks(_))) {
+            Some(i) => show(ui, i, d),
+            None => spawn(ui, 420, 260, App::Tasks(TasksApp::new()), d),
+        },
         Item::Terminal => {
             let ram = ui.ram_mib;
             spawn(ui, 560, 360, App::Terminal(Terminal::new(ram)), d)
@@ -567,7 +661,7 @@ fn open_kind(ui: &mut Ui, item: Item, d: &mut Option<Rect>) {
         },
         Item::Settings => match ui.windows.iter().position(|w| matches!(w.app, App::Settings)) {
             Some(i) => show(ui, i, d),
-            None => spawn(ui, 360, 214, App::Settings, d),
+            None => spawn(ui, 360, 262, App::Settings, d),
         },
         _ => {}
     }
@@ -596,7 +690,15 @@ fn apply(ui: &mut Ui, idx: usize, act: Act, d: &mut Option<Rect>) -> Option<Exit
         Act::Notice(m) => set_notice(ui, m, d),
         Act::Accent(c) => {
             set_accent(c);
+            settings::save();
             mark(d, Rect::new(0, 0, ui.w, ui.h));
+        }
+        Act::Tz(i) => {
+            rtc::set_tz(i);
+            settings::save();
+            ui.clock = clock_string();
+            mark(d, ui.clock_rect());
+            mark(d, ui.windows[idx].rect());
         }
         Act::Exit(e) => return try_exit(ui, e, d),
     }
@@ -716,27 +818,44 @@ fn on_press(ui: &mut Ui, x: i32, y: i32, now: u64, drag: &mut Option<Drag>, d: &
             raise(ui, i, d);
         }
         let i = ui.windows.len() - 1;
-        let (close, min, title, body, id, wx, wy) = {
+        let (close, maxb, min, grip, title, body, id, wx, wy, ww, wh, maxed) = {
             let w = &ui.windows[i];
             (
                 w.close_rect().contains(x, y),
+                w.max_rect().contains(x, y),
                 w.min_rect().contains(x, y),
+                w.grip_rect().contains(x, y),
                 w.title_rect().contains(x, y),
                 w.body_rect(),
                 w.id,
                 w.x,
                 w.y,
+                w.w,
+                w.h,
+                w.restore.is_some(),
             )
         };
         if close {
             close_window(ui, i, d);
+        } else if maxb {
+            toggle_max(ui, i, d);
         } else if min {
             minimize(ui, i, d);
+        } else if grip && !maxed {
+            *drag = Some(Drag { id, ox: 0, oy: 0, resize: true, select: false, w0: ww, h0: wh, mx0: x, my0: y });
         } else if title {
-            *drag = Some(Drag { id, ox: x - wx, oy: y - wy });
+            if is_double(ui, id, x, y, now) {
+                toggle_max(ui, i, d); // klik dua kali judul = maksimalkan / kembalikan
+            } else if !maxed {
+                *drag = Some(Drag { id, ox: x - wx, oy: y - wy, resize: false, select: false, w0: ww, h0: wh, mx0: x, my0: y });
+            }
         } else if body.contains(x, y) {
             let dbl = is_double(ui, id, x, y, now);
             let act = apps::click(&mut ui.windows[i], x - body.x0, y - body.y0, dbl);
+            if apps::selectable(&ui.windows[i]) {
+                // tombol ditahan setelah klik = seleksi teks
+                *drag = Some(Drag { id, ox: 0, oy: 0, resize: false, select: true, w0: ww, h0: wh, mx0: x, my0: y });
+            }
             return apply(ui, i, act, d);
         }
         return None;
@@ -803,6 +922,9 @@ fn run_inner(front_buf: &mut [u8], info: FrameBufferInfo, ram_mib: u64) -> Resul
 
     // Desktop kosong saat pertama tampil (tanpa jendela default)
     let mut dirty: Option<Rect> = Some(screen);
+    if persist::needs_format() {
+        set_notice(&mut ui, String::from("Disk data belum diformat: ketik 'format yes' di Terminal"), &mut dirty);
+    }
 
     let mut cursor = Cursor::new();
     let mut first = true;
@@ -834,13 +956,20 @@ fn run_inner(front_buf: &mut [u8], info: FrameBufferInfo, ram_mib: u64) -> Resul
             ui.clock = clock_string();
             mark(&mut dirty, ui.clock_rect());
             for w in &ui.windows {
-                if !w.minimized && matches!(w.app, App::Info) {
+                if !w.minimized && matches!(w.app, App::Info | App::Tasks(_)) {
                     mark(&mut dirty, w.rect());
                 }
             }
             if matches!(&ui.notice, Some((_, exp)) if sec >= *exp) {
                 ui.notice = None;
                 mark(&mut dirty, ui.taskbar_rect());
+            }
+        }
+
+        // output tugas Terminal yang sedang berjalan
+        for w in ui.windows.iter_mut() {
+            if apps::poll(w) {
+                mark(&mut dirty, w.rect());
             }
         }
 
@@ -862,18 +991,44 @@ fn run_inner(front_buf: &mut [u8], info: FrameBufferInfo, ram_mib: u64) -> Resul
             if pressed {
                 if let Some(dr) = drag {
                     if let Some(i) = ui.windows.iter().position(|w| w.id == dr.id) {
-                        let ww = ui.windows[i].w;
-                        let nx = (m.x - dr.ox).clamp(-(ww - 80), sw - 80);
-                        let ny = (m.y - dr.oy).clamp(0, sh - TB_H - TITLE_H);
-                        if nx != ui.windows[i].x || ny != ui.windows[i].y {
-                            mark(&mut dirty, ui.windows[i].rect());
-                            ui.windows[i].x = nx;
-                            ui.windows[i].y = ny;
-                            mark(&mut dirty, ui.windows[i].rect());
+                        if dr.select {
+                            let b = ui.windows[i].body_rect();
+                            let act = apps::drag(&mut ui.windows[i], m.x - b.x0, m.y - b.y0);
+                            let _ = apply(&mut ui, i, act, &mut dirty);
+                        } else if dr.resize {
+                            let (minw, minh) = min_size(&ui.windows[i].app);
+                            let (wx, wy) = (ui.windows[i].x, ui.windows[i].y);
+                            let nw = (dr.w0 + m.x - dr.mx0).clamp(minw, (sw - wx).max(minw));
+                            let nh = (dr.h0 + m.y - dr.my0).clamp(minh, (sh - TB_H - wy).max(minh));
+                            if nw != ui.windows[i].w || nh != ui.windows[i].h {
+                                mark(&mut dirty, ui.windows[i].rect());
+                                ui.windows[i].w = nw;
+                                ui.windows[i].h = nh;
+                                apps::fit(&mut ui.windows[i]);
+                                mark(&mut dirty, ui.windows[i].rect());
+                            }
+                        } else {
+                            let ww = ui.windows[i].w;
+                            let nx = (m.x - dr.ox).clamp(-(ww - 80), sw - 80);
+                            let ny = (m.y - dr.oy).clamp(0, sh - TB_H - TITLE_H);
+                            if nx != ui.windows[i].x || ny != ui.windows[i].y {
+                                mark(&mut dirty, ui.windows[i].rect());
+                                ui.windows[i].x = nx;
+                                ui.windows[i].y = ny;
+                                mark(&mut dirty, ui.windows[i].rect());
+                            }
                         }
                     }
                 }
             } else {
+                if let Some(dr) = drag {
+                    if dr.select {
+                        if let Some(i) = ui.windows.iter().position(|w| w.id == dr.id) {
+                            let act = apps::release(&mut ui.windows[i]);
+                            let _ = apply(&mut ui, i, act, &mut dirty);
+                        }
+                    }
+                }
                 drag = None;
             }
 
@@ -898,7 +1053,9 @@ fn run_inner(front_buf: &mut [u8], info: FrameBufferInfo, ram_mib: u64) -> Resul
             cursor.show(&mut front, m.x, m.y);
         }
 
-        x86_64::instructions::hlt();
+        persist::autosave_tick(); // simpan perubahan berkas ke disk
+        net::poll(); // proses paket jaringan yang masuk
+        sched::idle(); // beri giliran ke tugas lain, atau tidur sampai interrupt
     }
 }
 
@@ -911,10 +1068,12 @@ pub fn launch(ram_mib: u64) {
     match r {
         Ok(Exit::Shell) => {}
         Ok(Exit::Reboot) => {
+            persist::flush();
             println!("Mereset sistem...");
             power::reboot();
         }
         Ok(Exit::Poweroff) => {
+            persist::flush();
             println!("Mematikan sistem...");
             if !power::poweroff() {
                 console::set_color(console::RED);

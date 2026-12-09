@@ -6,6 +6,7 @@ use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use spin::Mutex;
 
 const MAX_NAME: usize = 32;
@@ -56,6 +57,15 @@ pub struct Entry {
     pub name: String,
     pub is_dir: bool,
     pub size: usize,
+}
+
+/// Ada perubahan yang belum disimpan ke disk, dan kapan perubahan terakhir (tick).
+pub static DIRTY: AtomicBool = AtomicBool::new(false);
+pub static LAST_CHANGE: AtomicU64 = AtomicU64::new(0);
+
+fn changed() {
+    LAST_CHANGE.store(crate::timer::ticks(), Ordering::Relaxed);
+    DIRTY.store(true, Ordering::Relaxed);
 }
 
 pub struct RamFs {
@@ -241,6 +251,7 @@ impl RamFs {
         self.check_parent(path)?;
         self.check_room()?;
         self.nodes.insert(path.to_string(), Node::Dir);
+        changed();
         Ok(())
     }
 
@@ -253,6 +264,7 @@ impl RamFs {
         self.check_parent(path)?;
         self.check_room()?;
         self.nodes.insert(path.to_string(), Node::File(Vec::new()));
+        changed();
         Ok(())
     }
 
@@ -274,6 +286,7 @@ impl RamFs {
             return Err(FsError::Full);
         }
         self.nodes.insert(path.to_string(), Node::File(data.to_vec()));
+        changed();
         Ok(())
     }
 
@@ -293,6 +306,7 @@ impl RamFs {
         if let Some(Node::File(v)) = self.nodes.get_mut(path) {
             v.extend_from_slice(data);
         }
+        changed();
         Ok(())
     }
 
@@ -301,6 +315,7 @@ impl RamFs {
             None => Err(FsError::NotFound),
             Some(Kind::File) => {
                 self.nodes.remove(path);
+                changed();
                 Ok(())
             }
             Some(Kind::Dir) => {
@@ -315,6 +330,7 @@ impl RamFs {
                     self.nodes.remove(&k);
                 }
                 self.nodes.remove(path);
+                changed();
                 Ok(())
             }
         }
@@ -372,7 +388,80 @@ impl RamFs {
                 self.nodes.insert(nk, node);
             }
         }
+        changed();
         Ok(())
+    }
+}
+
+impl RamFs {
+    /// Serialisasi seluruh pohon (untuk disimpan ke disk).
+    /// Format: jumlah node (u32), lalu per node: jenis (0=dir,1=file), panjang path (u16),
+    /// path, dan untuk file: panjang data (u32) + data. Semua little-endian.
+    pub fn snapshot(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&(self.nodes.len() as u32).to_le_bytes());
+        for (path, node) in &self.nodes {
+            let pb = path.as_bytes();
+            match node {
+                Node::Dir => out.push(0),
+                Node::File(_) => out.push(1),
+            }
+            out.extend_from_slice(&(pb.len() as u16).to_le_bytes());
+            out.extend_from_slice(pb);
+            if let Node::File(v) = node {
+                out.extend_from_slice(&(v.len() as u32).to_le_bytes());
+                out.extend_from_slice(v);
+            }
+        }
+        out
+    }
+
+    /// Bangun ulang pohon dari `snapshot`. Mengembalikan None kalau data tidak valid.
+    pub fn restore(data: &[u8]) -> Option<RamFs> {
+        fn take<'a>(d: &'a [u8], pos: &mut usize, n: usize) -> Option<&'a [u8]> {
+            let end = pos.checked_add(n)?;
+            let s = d.get(*pos..end)?;
+            *pos = end;
+            Some(s)
+        }
+        let mut pos = 0usize;
+        let count = u32::from_le_bytes(take(data, &mut pos, 4)?.try_into().ok()?) as usize;
+        if count > MAX_NODES {
+            return None;
+        }
+        let mut fs = RamFs::new();
+        for _ in 0..count {
+            let kind = take(data, &mut pos, 1)?[0];
+            let plen = u16::from_le_bytes(take(data, &mut pos, 2)?.try_into().ok()?) as usize;
+            let path = core::str::from_utf8(take(data, &mut pos, plen)?).ok()?;
+            if !path.starts_with('/') || path.len() > MAX_PATH {
+                return None;
+            }
+            if path[1..].split('/').any(|c| !valid_name(c)) {
+                return None;
+            }
+            if !fs.parent_is_dir(path) {
+                return None;
+            }
+            match kind {
+                0 => {
+                    fs.nodes.insert(path.to_string(), Node::Dir);
+                }
+                1 => {
+                    let dl = u32::from_le_bytes(take(data, &mut pos, 4)?.try_into().ok()?) as usize;
+                    if dl > MAX_TOTAL {
+                        return None;
+                    }
+                    let d = take(data, &mut pos, dl)?;
+                    fs.nodes.insert(path.to_string(), Node::File(d.to_vec()));
+                }
+                _ => return None,
+            }
+        }
+        if fs.used() > MAX_TOTAL {
+            return None;
+        }
+        Some(fs)
     }
 }
 

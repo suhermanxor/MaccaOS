@@ -4,7 +4,7 @@ OS mainan berbasis Rust (x86_64), dibuat untuk senang-senang.
 
 Fitur: boot splash dengan logo (fade-in + progress bar), console framebuffer
 dengan buffer teks, scrollback 1000 baris dan warna, GDT/TSS/IDT dengan exception handler, timer PIT 100 Hz,
-keyboard dan mouse PS/2, paging + heap, RAM disk berfolder, editor teks mini, shell `maccaos:/>`.
+keyboard dan mouse PS/2, paging + heap, RAM disk berfolder yang tersimpan permanen ke disk (MaccaFS), editor teks mini, shell `maccaos:/>`.
 
 ## 1. Kebutuhan
 
@@ -38,6 +38,12 @@ cargo run -- --uefi      # boot lewat UEFI (butuh OVMF)
 cargo run -- --debug     # log exception CPU dari QEMU, tanpa reboot otomatis
 cargo run -- --export    # simpan image ke dist/ lalu jalankan
 cargo run -- --export --no-run   # hanya simpan image ke dist/
+cargo run -- --no-disk    # tanpa disk data (RAM disk sementara)
+cargo run -- --reset-disk # buat ulang disk data kosong (hapus semua data tersimpan)
+cargo run -- --ahci       # pasang disk data lewat controller SATA (AHCI), untuk mengetes driver AHCI
+cargo run -- --usb        # pasang disk data sebagai flashdisk USB (xHCI), untuk mengetes driver USB (lalu: usb on yes)
+cargo run -- --usbhid     # tambah keyboard + mouse USB (xHCI), untuk mengetes driver HID (lalu: usb on yes)
+cargo run -- --reset-disk --part   # disk data baru berisi satu partisi MaccaOS (MBR 0xDA), untuk mengetes dukungan partisi
 ```
 
 Build pertama agak lama karena bootloader ikut dikompilasi. Klik jendela QEMU
@@ -67,6 +73,9 @@ isi flashdisk akan terhapus.
 | Tampilan | `logo`, `color <nama>`, `date [utc]`, `mousetest`, `gui` |
 | Folder | `pwd`, `cd [path]`, `ls [path]`, `mkdir <path>`, `tree [path]` |
 | File | `cat`, `edit`, `touch`, `write`, `append`, `cp`, `mv`, `rm [-r]`, `df` |
+| Disk | `disk` (status), `disk scan` (diagnosis: apa yang terdeteksi dan kenapa), `sync`, `format yes` |
+| Tugas | `ps`, `kill <id>`, `sleep <detik>`, `count <n>`, `bg <sleep\|count\|ping ...>` |
+| Jaringan | `ifconfig [ip [gateway [mask]]]`, `arp`, `ping <ip> [jumlah]` |
 
 Path boleh absolut (`/home/a.txt`) atau relatif (`../tmp`, `./a.txt`). `cp` dan `mv` ke
 folder yang sudah ada otomatis memasukkan file ke dalamnya; `mv` juga bisa memindah folder.
@@ -108,7 +117,7 @@ langsung ke shell teks. Untuk mematikan autostart, ubah `GUI_AUTOSTART` di `kern
 |---|---|
 | Ikon desktop | Klik dua kali: Berkas, Editor, Terminal, Info, Pengaturan (desktop kosong saat pertama tampil) |
 | Menu **MaccaOS** (taskbar kiri) | Buka aplikasi, **Shell Teks**, **Mulai Ulang**, **Matikan** |
-| Jendela | Klik untuk fokus (maju ke depan), seret judul untuk menggeser, `_` minimize, `x` tutup |
+| Jendela | Klik untuk fokus (maju ke depan), seret judul untuk menggeser, seret **pojok kanan-bawah** untuk mengubah ukuran, klik dua kali judul atau tombol kotak untuk memaksimalkan/mengembalikan, `_` minimize, `x` tutup |
 | Taskbar | Satu tombol per jendela: klik untuk fokus, klik lagi untuk minimize |
 | Jam | WITA, di kanan taskbar |
 | **Esc** | Tutup menu; kalau tidak ada menu dan fokus bukan editor, keluar ke shell teks |
@@ -119,8 +128,15 @@ Aplikasi:
   Keyboard: panah, Enter (buka), Backspace (naik folder), Delete (hapus).
 - **Editor Teks**: Ctrl+S simpan, Ctrl+Q tutup (kalau belum disimpan, diminta dua kali), klik untuk memindah kursor.
   Esc tidak keluar dari desktop saat editor yang fokus.
+- **Monitor Tugas**: daftar tugas kernel (ID, nama, status) dan tombol **Matikan** (atau Delete) untuk menghentikan tugas terpilih.
 - **Terminal**: shell di dalam jendela (history dengan panah atas/bawah, PgUp/PgDn untuk scroll). `edit <file>` membuka jendela Editor. `clear`, `exit`, `reboot`, `poweroff` didukung; `gui`, `logo`, `mousetest`, `color` hanya di shell teks.
-- **Pengaturan**: ganti warna aksen (mint, biru, ungu, oranye, kuning, merah muda).
+- **Pengaturan**: warna aksen (6 pilihan) dan **zona waktu** (WIB/WITA/WIT, default WITA). Tersimpan di `/settings.cfg`, jadi ikut tersimpan ke disk data. Di shell: `tz wib|wita|wit`.
+
+**Seleksi teks dengan mouse**: di Editor, klik lalu **seret** untuk memilih teks (boleh banyak baris; mengetik atau Backspace/Delete menggantikan atau menghapus pilihan; `Ctrl+C/X/V` bekerja pada pilihan). Di Terminal, seret di atas output untuk memilih; saat tombol dilepas, pilihan **otomatis disalin** (klik tanpa menggeser menyalin satu baris).
+
+**Salin-tempel** (clipboard bersama semua jendela): di Editor `Ctrl+C` menyalin baris kursor, `Ctrl+X` memotongnya, `Ctrl+V` menempel (boleh banyak baris);
+di Terminal `Ctrl+C` menyalin teks yang sedang diketik, `Ctrl+V` menempel, dan **klik sebuah baris output** menyalin baris itu;
+di Berkas `Ctrl+C` menyalin path item terpilih.
 - **Info Sistem**: resolusi, RAM, uptime, status mouse.
 
 Shell dan GUI memakai RAM disk yang sama, jadi file yang dibuat di satu tempat langsung terlihat di tempat lain.
@@ -134,6 +150,121 @@ Perintah `gui` di shell membuka desktop lagi; `poweroff` mematikan komputer dari
 | Enter / Backspace / Delete / Tab | Edit teks (Tab = 4 spasi) |
 | **Ctrl+S** | Simpan ke RAM disk |
 | **Ctrl+Q** | Keluar (tekan dua kali kalau belum disimpan) |
+
+## Penyimpanan permanen (disk data)
+
+RAM disk tetap jadi struktur utama (cepat), tetapi sekarang disalin ke disk dan dimuat kembali saat boot.
+
+- `cargo run` otomatis membuat **`disk/maccaos-data.img`** (64 MiB) dan memasangnya ke QEMU sebagai disk IDE kedua.
+- **Pertama kali**: disk masih kosong. Ketik **`format yes`** (di shell atau Terminal). Setelah itu semua perubahan
+  berkas tersimpan otomatis ~2 detik setelah perubahan terakhir, dan juga saat `reboot`/`poweroff`.
+- **Boot berikutnya**: isi disk dimuat otomatis; baris `Disk data (...) : N file dimuat` muncul saat boot.
+- `sync` menyimpan sekarang, `disk` menampilkan status.
+- Penulisan memakai dua slot bergantian (payload dulu, header terakhir), jadi kalau listrik mati saat menyimpan,
+  simpanan sebelumnya tetap utuh. Data dilindungi checksum.
+
+**Keselamatan:** MaccaOS hanya menulis ke disk yang sudah bertanda MaccaFS, atau yang sektor 0-nya
+kosong total dan kamu format sendiri dengan `format yes`. Disk yang punya tabel partisi atau boot sector
+(termasuk disk boot dan disk Windows/Linux) **tidak pernah disentuh**.
+
+**Driver disk:** ATA/IDE (PIO) dan **AHCI (SATA)**. AHCI memakai PCI + DMA lewat satu halaman bounce
+(transfer 4 KiB per perintah), dengan polling dan semua timeout dibatasi. Cara mengetesnya di QEMU:
+
+```powershell
+cargo run -- --ahci         # disk data muncul sebagai "SATA port 0"
+```
+
+### Partisi
+
+MaccaOS memakai salah satu dari tiga lokasi, berurutan:
+
+1. disk/partisi yang **sudah berstempel MaccaFS** (dimuat otomatis),
+2. **partisi bertipe MaccaOS** yang sektor awalnya kosong: MBR tipe `0xDA`, atau GPT dengan GUID tipe
+   `4D616363-614F-5300-A1B2-4D4143434653`,
+3. disk **tanpa tabel partisi** yang sektor 0-nya kosong total.
+
+Partisi lain (Windows, Linux, EFI, data) dan disk berisi apa pun **tidak pernah ditulis**. Tabel partisi hanya dibaca.
+`disk scan` menampilkan tiap disk dan partisinya beserta alasan diterima atau diabaikan.
+
+Menyiapkan partisi MaccaOS di Windows (`diskpart`; **pilih disk dengan benar, `clean` menghapus semuanya**):
+
+```
+diskpart
+list disk
+select disk N
+clean
+convert gpt
+create partition primary
+set id=4D616363-614F-5300-A1B2-4D4143434653
+exit
+```
+
+(Untuk MBR: `convert mbr`, `create partition primary`, `set id=DA`.) Atau, lebih sederhana: cukup `clean` saja,
+lalu MaccaOS memformat seluruh disk (lokasi no. 3). Di Linux: `sgdisk -n 1:0:0 -t 1:4D616363-614F-5300-A1B2-4D4143434653 /dev/sdX`.
+Setelah itu boot MaccaOS dan ketik `format yes`.
+
+### Flashdisk USB (xHCI + USB Mass Storage)
+
+Driver USB mengambil alih controller **xHCI (USB 3)** dari BIOS, mengenali flashdisk yang tersambung
+**langsung ke port komputer** (tanpa hub), lalu membacanya sebagai disk biasa (SCSI READ/WRITE lewat Bulk-Only
+Transport, blok 512 byte). Lokasi data memakai aturan yang sama (partisi MaccaOS atau disk kosong).
+
+**Keyboard dan mouse USB (HID boot)** ikut dikenali oleh `usb on yes` dan langsung aktif: MaccaOS membacanya sendiri
+(keyboard layout US, key repeat, Ctrl+huruf, panah/Home/End/PgUp/PgDn/Delete; mouse 3 tombol). Hanya yang tersambung
+**langsung ke port komputer** (tanpa hub).
+
+**USB tidak aktif otomatis.** Mengambil alih xHCI mematikan emulasi PS/2 milik BIOS; kalau keyboard/mouse USB Anda tidak
+terbaca driver HID (mis. lewat hub), keduanya bisa berhenti sampai restart (keyboard internal laptop tidak terpengaruh). Karena itu:
+
+```
+usb            # lihat hasil terakhir
+usb on         # tampilkan peringatan
+usb on yes     # aktifkan USB: keyboard + mouse USB aktif, flashdisk dicari dan dipakai sebagai disk data
+disk scan      # diagnosis lengkap (bagian USB ikut tampil)
+```
+
+Rencana dua flashdisk: **flashdisk 1** = boot MaccaOS (tidak pernah ditulis; punya tabel partisi sehingga otomatis
+diabaikan), **flashdisk 2** = data. Siapkan flashdisk 2 dengan `diskpart` (`clean`, lihat bagian Partisi), colok sebelum
+boot atau sebelum `usb on yes`, lalu `usb on yes` dan `format yes` sekali.
+
+Mengetes di QEMU: `cargo run -- --reset-disk --usb`, lalu `usb on yes` dan `format yes`; setelah restart, `usb on yes` lagi
+dan berkas harus kembali. Untuk memuat otomatis saat boot, ubah `USB_AUTOINIT` di `kernel/src/main.rs` (hanya kalau keyboard
+Anda tetap berfungsi setelah `usb on yes`).
+
+**Batasan:** hanya xHCI (bukan EHCI/OHCI murni), tanpa hub, keyboard/mouse hanya HID boot protocol (tanpa LED Caps Lock, tanpa scroll wheel, tanpa layout selain US), tanpa hot-plug, transfer 4 KiB per perintah, blok 4096 byte belum didukung,
+dan satu perangkat gagal tidak dipulihkan otomatis (restart).
+
+## Multitasking (kooperatif)
+
+MaccaOS menjalankan beberapa **tugas** (kernel thread), masing-masing dengan stack sendiri (128 KiB) dan context switch sungguhan
+(`sched.rs`). Pergantian tugas **kooperatif**: terjadi hanya di titik yang disengaja (`sleep_ms`, `yield_now`, `idle`), bukan diputus paksa
+oleh timer. Alasannya: pergantian paksa mengharuskan semua lock di kernel (heap, layar, filesystem, disk) aman terhadap preemption, dan satu
+lock yang terlewat berarti deadlock. Konsekuensinya: tugas yang berjalan lama harus memanggil `sleep_ms`/`yield_now` dan memeriksa
+`sched::cancelled()`, dan **tugas yang tidak pernah menyerahkan CPU akan membekukan semuanya**. Perintah bawaan yang menunggu (`ping`, `sleep`,
+`count`) sudah mengikuti aturan ini.
+
+Di desktop, **setiap perintah di jendela Terminal berjalan di tugasnya sendiri**: GUI tetap responsif, beberapa Terminal bisa berjalan bersamaan,
+`Ctrl+C` membatalkan perintah, dan menutup jendela membatalkan tugasnya. Coba: buka dua Terminal, ketik `count 20` di satu dan `ping 10.0.2.2` di
+yang lain; lihat keduanya di **Monitor Tugas**. Di shell teks: `bg count 10` menjalankan tugas latar belakang, `ps` dan `kill <id>` untuk mengelolanya.
+
+**Aturan untuk kode baru:** jangan memanggil `yield_now`/`sleep_ms` sambil memegang lock spin (`FS`, disk, dsb.).
+
+## Jaringan
+
+Driver **Intel e1000** (kartu default QEMU; keluarga 8254x) dengan polling, dan tumpukan minimal: Ethernet, **ARP**, **IPv4**, **ICMP echo**.
+Konfigurasi statis untuk jaringan bawaan QEMU: IP `10.0.2.15`, gateway `10.0.2.2` (ubah dengan `ifconfig <ip> <gateway> [mask]`).
+
+```
+ifconfig            # MAC, IP, link, jumlah paket
+arp                 # tabel ARP
+ping 10.0.2.2       # ping gateway (4 kali); ping <ip> <jumlah>
+```
+
+`cargo run` otomatis menambah `-nic user,model=e1000` (matikan dengan `--no-net`). Mengetes ping ke internet lewat QEMU user-mode networking
+bergantung pada host (ICMP ke luar sering dibatasi); ping ke `10.0.2.2` seharusnya selalu berhasil.
+
+**Batasan:** belum ada DHCP, UDP, TCP, atau DNS (jadi ping hanya ke alamat IP); hanya e1000 (bukan e1000e, Realtek, WiFi); tanpa interrupt
+(paket diproses saat loop utama berjalan); di PC asli hanya berguna kalau kartunya keluarga 8254x.
 
 ## 4. Struktur proyek
 
@@ -162,9 +293,21 @@ maccaos/
         ├── apps.rs        aplikasi jendela: Berkas, Editor, Terminal, Pengaturan, Info
         ├── memory.rs      page table mapper + frame allocator
         ├── allocator.rs   heap 64 MiB
-        ├── fs.rs          RAM disk berbentuk pohon direktori
+        ├── fs.rs          RAM disk berbentuk pohon direktori + serialisasi (snapshot/restore)
+        ├── ata.rs         driver disk ATA PIO (LBA28)
+        ├── ahci.rs        driver disk SATA (AHCI, DMA, polling)
+        ├── pci.rs         akses PCI configuration space
+        ├── xhci.rs        driver xHCI (USB 3): ring TRB, port, slot, transfer control/bulk
+        ├── usb.rs         enumerasi USB + USB Mass Storage (BOT/SCSI) jadi UsbDrive
+        ├── disk.rs        penyatu ATA + AHCI jadi satu tipe Drive
+        ├── part.rs        membaca tabel partisi MBR/GPT (hanya baca)
+        ├── persist.rs     MaccaFS: simpan/muat RAM disk ke disk atau partisi, autosave, format
         ├── editor.rs      editor teks
-        ├── rtc.rs         jam CMOS + zona waktu (TZ_OFFSET/TZ_NAME, sekarang WITA)
+        ├── rtc.rs         jam CMOS + zona waktu (WIB/WITA/WIT, bisa diganti saat berjalan)
+        ├── settings.rs    pengaturan tersimpan di /settings.cfg (warna aksen, zona waktu)
+        ├── sched.rs       penjadwal tugas kooperatif (context switch, capture output per tugas)
+        ├── e1000.rs       driver kartu jaringan Intel e1000
+        ├── net.rs         Ethernet + ARP + IPv4 + ICMP (ping), konfigurasi statis
         ├── power.rs       reboot (ACPI, 8042, 0xCF9, triple fault) dan poweroff (ACPI S5)
         └── shell.rs       shell dan semua perintah
 ```
@@ -190,14 +333,19 @@ harus tepat `LOGO_W * LOGO_H * 3` byte.
 | Animasi lambat | Pastikan memakai `cargo run` (profil dev sudah `opt-level = 3`) |
 | Keyboard tidak merespons | Klik jendela QEMU. Di hardware asli, USB keyboard butuh emulasi PS/2 |
 | `poweroff` / menu Matikan tidak mematikan PC asli | Memakai ACPI S5 (membaca objek `_S5_` di DSDT) lalu port emulator sebagai cadangan; tidak semua firmware didukung. Kabari tipe PC-nya |
+| `ping` tidak ada balasan / `Tidak ada balasan ARP` | Cek `ifconfig` (link harus naik, IP harus satu jaringan dengan gateway). Di QEMU gunakan `ping 10.0.2.2`; jangan memakai `--no-net` |
+| Terminal terasa macet pada satu perintah | Tugas kooperatif: perintah yang tidak pernah `sleep`/`yield` membekukan GUI sampai selesai (mis. `usb on yes`, beberapa detik). Hentikan dengan Ctrl+C hanya berlaku untuk perintah yang memeriksa pembatalan |
+| `Disk data: tidak ada` padahal ada disk | Di QEMU pastikan tidak memakai `--no-disk`. Di PC asli: disk harus ATA/IDE atau SATA (AHCI) dan **kosong total**; disk berisi partisi sengaja diabaikan. NVMe belum didukung; USB perlu `usb on yes` |
+| `tidak ada disk data yang aman untuk diformat` | Tidak ada disk kosong yang terdeteksi. Jalankan **`disk scan`**: bagian "Keputusan saat boot" menjelaskan tiap disk (kosong/diabaikan/dll), dan bagian PCI menunjukkan jenis controller (AHCI/NVMe/RAID/USB) |
+| `format yes` menolak: "tabel partisi/boot" | Disk itu bukan disk kosong. Itu perlindungan yang disengaja. Pakai `cargo run -- --reset-disk` untuk disk data QEMU |
 | `reboot` tidak bereaksi di PC asli | Sudah memakai 4 metode berurutan (ACPI, 8042, port 0xCF9, triple fault). Di QEMU dengan `--debug`, reboot justru menutup QEMU karena ada `-no-reboot` |
-| `date` selisih jam | QEMU memberi RTC UTC. Perintah `date` sudah menambah +8 (WITA). Pakai `date utc` untuk jam mentah |
+| `date` selisih jam | QEMU memberi RTC UTC. `date` menambah selisih zona aktif (default WITA, +8); ganti dengan `tz wib` dsb. Pakai `date utc` untuk jam mentah |
 | Error nama feature `noto-sans-mono-bitmap` | Cek daftar feature versi crate yang terpasang di docs.rs, lalu sesuaikan `kernel/Cargo.toml` |
 
 ## 7. Batasan saat ini
 
 - Heap 64 MiB; butuh RAM minimal sekitar 128 MiB.
-- RAM disk hilang saat reboot (maks 512 KiB isi file, maks 512 file/folder, nama maks 32 karakter, path maks 128 karakter).
+- Penyimpanan permanen hanya di disk ATA/IDE atau SATA/AHCI yang kosong (lihat bagian di atas). RAM disk: maks 512 KiB isi file, maks 512 file/folder, nama maks 32 karakter, path maks 128 karakter).
 - Backspace belum menembus baris yang di-wrap otomatis (baris input panjang).
 - Hanya ASCII; keyboard layout US.
 - Frame allocator belum bisa mengembalikan frame.

@@ -32,8 +32,21 @@ pub fn push(c: char) {
     }
 }
 
-/// Dipanggil dari kode biasa.
+/// Dipanggil dari kode biasa (bukan interrupt handler), mis. driver keyboard USB.
+pub fn push_safe(c: char) {
+    without_interrupts(|| push(c));
+}
+
+/// Dipanggil dari kode biasa. Kalau antrean kosong, sekalian memeriksa keyboard/mouse USB.
 pub fn pop() -> Option<char> {
+    if let Some(c) = pop_raw() {
+        return Some(c);
+    }
+    crate::usb::poll();
+    pop_raw()
+}
+
+fn pop_raw() -> Option<char> {
     without_interrupts(|| {
         let mut r = RING.lock();
         if r.head == r.tail {

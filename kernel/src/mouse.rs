@@ -184,3 +184,19 @@ pub fn handle_byte(b: u8) {
     }
     s.seq = s.seq.wrapping_add(1);
 }
+
+/// Masukkan gerakan relatif dari sumber lain (mouse USB). Y positif = ke bawah.
+pub fn feed(dx: i32, dy: i32, buttons: u8) {
+    without_interrupts(|| {
+        let mut s = STATE.lock();
+        s.x = (s.x + dx).clamp(0, s.max_x);
+        s.y = (s.y + dy).clamp(0, s.max_y);
+        s.buttons = buttons & 0b111;
+        s.seq = s.seq.wrapping_add(1);
+    });
+}
+
+/// Tandai ada mouse (mis. mouse USB ditemukan).
+pub fn set_available() {
+    AVAILABLE.store(true, Ordering::Relaxed);
+}

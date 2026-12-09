@@ -1,6 +1,6 @@
 use crate::allocator::ALLOCATOR;
 use crate::fs::{join, resolve, FsError, Kind, RamFs, FS, MAX_TOTAL};
-use crate::{console, editor, gui, input, mouse, mousetest, power, rtc, splash, timer};
+use crate::{console, editor, gui, input, mouse, mousetest, net, persist, power, rtc, sched, splash, timer, usb};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -84,6 +84,96 @@ fn tree(fs: &RamFs, path: &str, prefix: &str) {
     }
 }
 
+/// Perintah yang tidak butuh RAM disk dan boleh menunggu (tidur/yield). Dijalankan TANPA memegang
+/// lock FS, supaya tugas lain tidak terkunci. Mengembalikan true kalau `line` termasuk perintah ini.
+pub fn execute_nofs(line: &str) -> bool {
+    let mut parts = line.split_whitespace();
+    let Some(cmd) = parts.next() else { return false };
+    let (a, b, c) = (parts.next(), parts.next(), parts.next());
+
+    match cmd {
+        "sleep" => {
+            let n = a.and_then(|x| x.parse::<u64>().ok()).unwrap_or(1).min(600);
+            println!("Tidur {} detik...", n);
+            sched::sleep_ms(n * 1000);
+            println!("{}", if sched::cancelled() { "Dibatalkan." } else { "Selesai." });
+        }
+        "count" => {
+            let n = a.and_then(|x| x.parse::<u64>().ok()).unwrap_or(5).min(1000);
+            for i in 1..=n {
+                if sched::cancelled() {
+                    println!("Dibatalkan.");
+                    return true;
+                }
+                println!("{}", i);
+                sched::sleep_ms(1000);
+            }
+            println!("Selesai.");
+        }
+        "ps" => {
+            println!("{:>3}  {:<12} {}", "ID", "NAMA", "STATUS");
+            for t in sched::list() {
+                println!("{:>3}  {:<12} {}", t.id, t.name, t.state);
+            }
+        }
+        "kill" => match a.and_then(|x| x.parse::<u32>().ok()) {
+            Some(id) => {
+                if sched::kill(id) {
+                    println!("Permintaan berhenti dikirim ke tugas {} (tugas berhenti saat memeriksa pembatalan)", id);
+                } else {
+                    println!("Tugas {} tidak ditemukan atau tidak bisa dihentikan", id);
+                }
+            }
+            None => println!("pakai: kill <id>   (lihat daftar: ps)"),
+        },
+        "bg" => {
+            let rest = String::from(args_after(line, 1));
+            let first = String::from(rest.split_whitespace().next().unwrap_or(""));
+            if matches!(first.as_str(), "sleep" | "count" | "ping") {
+                let id = sched::spawn(&first, move || {
+                    execute_nofs(&rest);
+                });
+                println!("Tugas latar belakang #{} dimulai (lihat: ps)", id);
+            } else {
+                println!("pakai: bg <sleep|count|ping ...>");
+            }
+        }
+        "ping" => match a.and_then(net::parse_ip) {
+            Some(ip) => {
+                let n = b.and_then(|x| x.parse::<u32>().ok()).unwrap_or(4).clamp(1, 100);
+                net::ping(ip, n);
+            }
+            None => println!("pakai: ping <ip> [jumlah]   (contoh: ping 10.0.2.2)"),
+        },
+        "ifconfig" | "ip" => match a {
+            None => println!("{}", net::status()),
+            Some(ip_s) => match net::parse_ip(ip_s) {
+                Some(ip) => {
+                    if net::set_addr(ip, b.and_then(net::parse_ip), c.and_then(net::parse_ip)) {
+                        println!("{}", net::status());
+                    } else {
+                        println!("Tidak ada antarmuka jaringan.");
+                    }
+                }
+                None => println!("pakai: ifconfig [ip [gateway [mask]]]"),
+            },
+        },
+        "arp" => println!("{}", net::arp_table()),
+        _ => return false,
+    }
+    true
+}
+
+/// Dipakai jendela Terminal (dalam tugas sendiri): perintah yang bisa menunggu jalan tanpa lock FS,
+/// sisanya lewat `execute` dengan lock FS.
+pub fn run_task_command(line: &str, ram_mib: u64, history: &[String], cwd: &mut String) {
+    if execute_nofs(line) {
+        return;
+    }
+    let mut fs = FS.lock();
+    execute(line, ram_mib, history, &mut fs, cwd);
+}
+
 pub fn run(ram_mib: u64) -> ! {
     let mut line = String::new();
     let mut history: Vec<String> = Vec::new();
@@ -105,6 +195,8 @@ pub fn run(ram_mib: u64) -> ! {
                 if cmd.split_whitespace().next() == Some("gui") {
                     // GUI memakai FS sendiri: jangan menahan lock-nya di sini
                     gui::launch(ram_mib);
+                } else if execute_nofs(&cmd) {
+                    // sudah ditangani tanpa memegang lock RAM disk
                 } else {
                     let mut fs = FS.lock();
                     execute(&cmd, ram_mib, &history, &mut fs, &mut cwd);
@@ -139,7 +231,11 @@ pub fn run(ram_mib: u64) -> ! {
                 }
             }
             Some(_) => {}
-            None => x86_64::instructions::hlt(),
+            None => {
+                persist::autosave_tick(); // simpan perubahan ke disk setelah ~2 detik tenang
+                net::poll();
+                sched::idle() // beri giliran ke tugas latar belakang, atau tidur sampai interrupt
+            }
         }
     }
 }
@@ -153,9 +249,12 @@ pub fn execute(line: &str, ram_mib: u64, history: &[String], fs: &mut RamFs, cwd
     match cmd {
         "help" => {
             println!("Sistem : help, clear, echo, uptime, mem, heap, history, panic, reboot, poweroff");
-            println!("Tampil : logo, color <nama>, date [utc], mousetest, gui  (PgUp/PgDn = scrollback)");
+            println!("Tampil : logo, color <nama>, date [utc], tz [wib|wita|wit], mousetest, gui  (PgUp/PgDn = scrollback)");
             println!("Folder : pwd, cd [path], ls [path], mkdir <path>, tree [path]");
             println!("File   : cat, edit, touch, write, append, cp, mv, rm [-r], df");
+            println!("Disk   : disk [scan], sync (simpan sekarang), format yes, usb [on]");
+            println!("Tugas  : ps, kill <id>, sleep <detik>, count <n>, bg <sleep|count|ping ...>");
+            println!("Jaringan: ifconfig [ip [gateway [mask]]], arp, ping <ip> [jumlah]");
         }
         "clear" => console::clear(),
         "echo" => println!("{}", args_after(line, 1)),
@@ -180,6 +279,17 @@ pub fn execute(line: &str, ram_mib: u64, history: &[String], fs: &mut RamFs, cwd
             console::redraw(); // isi layar shell dipulihkan
             console::reset_color();
         }
+        "tz" => match a {
+            Some(n) => match rtc::ZONES.iter().position(|z| z.0.eq_ignore_ascii_case(n)) {
+                Some(i) => {
+                    rtc::set_tz(i);
+                    crate::settings::save_into(fs);
+                    println!("Zona waktu: {} (UTC+{})", rtc::tz_name(), rtc::tz_offset());
+                }
+                None => println!("pakai: tz <wib|wita|wit>"),
+            },
+            None => println!("Zona waktu: {} (UTC+{})", rtc::tz_name(), rtc::tz_offset()),
+        },
         "mousetest" => {
             if mouse::available() {
                 mousetest::run();
@@ -201,8 +311,8 @@ pub fn execute(line: &str, ram_mib: u64, history: &[String], fs: &mut RamFs, cwd
             let zone = if a == Some("utc") {
                 "UTC"
             } else {
-                t.add_hours(rtc::TZ_OFFSET);
-                rtc::TZ_NAME
+                t.add_hours(rtc::tz_offset());
+                rtc::tz_name()
             };
             println!(
                 "{:04}-{:02}-{:02} {:02}:{:02}:{:02} {}",
@@ -356,7 +466,56 @@ pub fn execute(line: &str, ram_mib: u64, history: &[String], fs: &mut RamFs, cwd
         ),
 
         "panic" => panic!("panic sengaja dari shell"),
+        "sync" => match persist::sync_with(fs) {
+            Ok(n) => println!("Tersimpan ke disk ({} byte)", n),
+            Err(e) => {
+                console::set_color(console::RED);
+                println!("gagal: {}", e);
+                console::reset_color();
+            }
+        },
+        "usb" => match (a, b) {
+            (Some("on"), Some("yes")) => {
+                println!("Mengaktifkan USB (xHCI)... bisa beberapa detik");
+                let (ok, msg) = persist::init_usb_with(fs);
+                if !ok {
+                    console::set_color(console::RED);
+                }
+                println!("{}", msg);
+                console::reset_color();
+                println!("Detail perangkat USB: ketik 'usb'");
+            }
+            (Some("on"), _) => {
+                println!("PERINGATAN: ini mengambil alih controller USB dari BIOS.");
+                println!("Keyboard dan mouse USB (HID boot, langsung ke port komputer) akan dibaca MaccaOS sendiri.");
+                println!("Kalau tidak terbaca (mis. lewat hub), keduanya bisa BERHENTI sampai komputer di-restart.");
+                println!("(Keyboard internal laptop tidak terpengaruh.)");
+                println!("Hanya flashdisk yang tersambung LANGSUNG ke port komputer (tanpa hub) yang terbaca.");
+                println!("Lanjutkan dengan: usb on yes");
+            }
+            _ => println!("{}", usb::status()),
+        },
+        "disk" => match a {
+            Some("scan") => println!("{}", persist::scan_report()),
+            _ => println!("{}", persist::status()),
+        },
+        "format" => {
+            if a != Some("yes") {
+                println!("Ini menulis MaccaFS ke disk data yang masih kosong.");
+                println!("Ketik: format yes");
+            } else {
+                match persist::format_with(fs) {
+                    Ok(()) => println!("Disk diformat dan isi RAM disk tersimpan."),
+                    Err(e) => {
+                        console::set_color(console::RED);
+                        println!("gagal: {}", e);
+                        console::reset_color();
+                    }
+                }
+            }
+        }
         "poweroff" | "shutdown" => {
+            persist::flush_with(fs);
             println!("Mematikan sistem...");
             if !power::poweroff() {
                 console::set_color(console::RED);
@@ -365,6 +524,7 @@ pub fn execute(line: &str, ram_mib: u64, history: &[String], fs: &mut RamFs, cwd
             }
         }
         "reboot" => {
+            persist::flush_with(fs);
             println!("Mereset sistem...");
             power::reboot();
         }

@@ -1,6 +1,6 @@
 //! Runner: membuat image MaccaOS (lewat build.rs) lalu menjalankannya di QEMU.
 //!
-//! Pemakaian: cargo run -- [--uefi] [--debug] [--export] [--no-run]
+//! Pemakaian: cargo run -- [--uefi] [--debug] [--export] [--no-run] [--no-disk] [--reset-disk] [--part] [--ahci] [--usb] [--usbhid] [--no-net]
 
 use std::path::{Path, PathBuf};
 use std::process::{exit, Command};
@@ -20,6 +20,39 @@ const OVMF_PATHS: &[&str] = &[
     "/usr/share/qemu/OVMF.fd",
     "/opt/homebrew/share/qemu/edk2-x86_64-code.fd",
 ];
+
+/// Disk data untuk penyimpanan permanen (dibuat otomatis, dipasang sebagai IDE primary slave).
+const DISK_PATH: &str = "disk/maccaos-data.img";
+const DISK_MIB: u64 = 64;
+
+fn ensure_disk(reset: bool, partitioned: bool) {
+    if reset {
+        let _ = std::fs::remove_file(DISK_PATH);
+    }
+    if !Path::new(DISK_PATH).exists() {
+        use std::io::Write;
+        std::fs::create_dir_all("disk").expect("gagal membuat folder disk");
+        let mut f = std::fs::File::create(DISK_PATH).expect("gagal membuat disk data");
+        f.set_len(DISK_MIB * 1024 * 1024).expect("gagal mengatur ukuran disk data");
+        if partitioned {
+            // MBR dengan satu partisi bertipe 0xDA (MaccaOS) mulai sektor 2048
+            let total = (DISK_MIB * 2048) as u32;
+            let (start, len) = (2048u32, total - 2048);
+            let mut mbr = [0u8; 512];
+            mbr[446 + 1..446 + 4].copy_from_slice(&[0xFE, 0xFF, 0xFF]);
+            mbr[446 + 4] = 0xDA;
+            mbr[446 + 5..446 + 8].copy_from_slice(&[0xFE, 0xFF, 0xFF]);
+            mbr[446 + 8..446 + 12].copy_from_slice(&start.to_le_bytes());
+            mbr[446 + 12..446 + 16].copy_from_slice(&len.to_le_bytes());
+            mbr[510] = 0x55;
+            mbr[511] = 0xAA;
+            f.write_all(&mbr).expect("gagal menulis MBR");
+            println!("Disk data baru dibuat: {DISK_PATH} ({DISK_MIB} MiB) dengan partisi MaccaOS (MBR, tipe 0xDA). Di MaccaOS ketik: format yes");
+        } else {
+            println!("Disk data baru dibuat: {DISK_PATH} ({DISK_MIB} MiB, tanpa partisi). Di MaccaOS ketik: format yes");
+        }
+    }
+}
 
 const VARS_NAMES: &[&str] = &["edk2-i386-vars.fd", "OVMF_VARS.fd", "OVMF_VARS_4M.fd"];
 
@@ -90,13 +123,38 @@ fn main() {
     let mut cmd = Command::new("qemu-system-x86_64");
     if has("--uefi") {
         add_firmware(&mut cmd);
-        cmd.arg("-drive").arg(format!("format=raw,file={uefi_img}"));
+        cmd.arg("-drive").arg(format!("format=raw,file={uefi_img},if=ide,index=0"));
     } else {
-        cmd.arg("-drive").arg(format!("format=raw,file={bios_img}"));
+        cmd.arg("-drive").arg(format!("format=raw,file={bios_img},if=ide,index=0"));
     }
     cmd.args(["-m", "256M", "-vga", "std"]);
+    if !has("--no-net") {
+        // Kartu jaringan e1000 dengan jaringan "user" bawaan QEMU (IP tamu 10.0.2.15, gateway 10.0.2.2)
+        cmd.args(["-nic", "user,model=e1000"]);
+    }
+    if !has("--no-disk") {
+        ensure_disk(has("--reset-disk"), has("--part"));
+        if has("--ahci") {
+            // Disk data lewat controller SATA (AHCI), untuk mengetes driver AHCI
+            cmd.args(["-device", "ahci,id=ahci0"]);
+            cmd.arg("-drive").arg(format!("id=dd0,file={DISK_PATH},if=none,format=raw"));
+            cmd.args(["-device", "ide-hd,drive=dd0,bus=ahci0.0"]);
+        } else if has("--usb") {
+            // Disk data sebagai flashdisk USB (controller xHCI), untuk mengetes driver USB
+            cmd.args(["-device", "qemu-xhci,id=xhci"]);
+            cmd.arg("-drive").arg(format!("id=usbd,file={DISK_PATH},if=none,format=raw"));
+            cmd.args(["-device", "usb-storage,bus=xhci.0,drive=usbd"]);
+        } else {
+            cmd.arg("-drive").arg(format!("format=raw,file={DISK_PATH},if=ide,index=1"));
+        }
+    }
     if has("--debug") {
         cmd.args(["-d", "int,cpu_reset", "-no-reboot"]);
+    }
+
+    if has("--usbhid") {
+        // Keyboard + mouse USB lewat controller xHCI sendiri, untuk mengetes driver HID
+        cmd.args(["-device", "qemu-xhci,id=xhci2", "-device", "usb-kbd,bus=xhci2.0", "-device", "usb-mouse,bus=xhci2.0"]);
     }
 
     match cmd.status() {

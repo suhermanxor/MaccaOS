@@ -8,8 +8,12 @@ extern crate alloc;
 #[macro_use]
 mod console;
 mod allocator;
+mod ahci;
 mod apps;
+mod ata;
 mod cursor;
+mod disk;
+mod e1000;
 mod editor;
 mod fs;
 mod gdt;
@@ -20,11 +24,19 @@ mod interrupts;
 mod memory;
 mod mouse;
 mod mousetest;
+mod net;
+mod part;
+mod persist;
+mod pci;
 mod power;
 mod rtc;
+mod sched;
+mod settings;
 mod shell;
 mod splash;
 mod timer;
+mod usb;
+mod xhci;
 
 use bootloader_api::{
     config::Mapping,
@@ -36,6 +48,11 @@ use console::{MINT, RED};
 
 /// Langsung masuk desktop setelah boot (butuh mouse PS/2). Esc atau menu "Shell Teks" membuka shell teks.
 const GUI_AUTOSTART: bool = true;
+
+/// Aktifkan USB (flashdisk data, keyboard, mouse) otomatis saat boot. Default mati karena driver USB
+/// belum teruji di semua PC. Cara aman: ketik `usb on yes` dulu; kalau keyboard/mouse USB tetap
+/// berfungsi sesudahnya, baru ubah ini jadi true.
+const USB_AUTOINIT: bool = false;
 use x86_64::VirtAddr;
 
 pub static BOOTLOADER_CONFIG: BootloaderConfig = {
@@ -68,6 +85,8 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     let mut mapper = unsafe { memory::init_mapper(phys_offset) };
     let mut frames = memory::BootFrameAllocator::new(regions);
     allocator::init(&mut mapper, &mut frames).expect("inisialisasi heap gagal");
+    memory::install(mapper, frames, phys_offset); // dipakai driver disk (DMA + MMIO)
+    sched::init(); // tugas 0 = konteks boot ini
 
     // Pemakaian terakhir framebuffer -> buffer boleh 'static
     let fb = boot_info.framebuffer.as_mut().expect("tidak ada framebuffer");
@@ -84,6 +103,16 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     x86_64::instructions::interrupts::enable();
 
     fs::seed(); // isi awal RAM disk (dipakai shell dan aplikasi GUI)
+    // Cari disk data; kalau ada MaccaFS, isi RAM disk diganti dengan isi disk
+    let (mut disk_ok, mut disk_msg) = persist::init();
+    if USB_AUTOINIT && !persist::has_disk() {
+        let mut f = fs::FS.lock();
+        let r = persist::init_usb_with(&mut f);
+        disk_ok = r.0;
+        disk_msg = r.1;
+    }
+    settings::load(); // zona waktu + warna aksen yang tersimpan
+    let (net_ok, net_msg) = net::init(); // kartu jaringan e1000 (kalau ada)
 
     console::with_framebuffer(|buf, info| splash::run(buf, info));
     console::clear();
@@ -109,6 +138,8 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     console::status(true, "Keyboard PS/2 aktif");
     console::status(mouse_ok, "Mouse PS/2 aktif");
     console::status(usable > 0, "Deteksi memori");
+    console::status(disk_ok, &disk_msg);
+    console::status(net_ok, &net_msg);
     println!("         RAM usable: {} MiB", ram_mib);
     println!();
 

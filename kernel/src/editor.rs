@@ -106,6 +106,83 @@ impl Buffer {
         self.cx = self.cx.min(self.cur_len());
     }
 
+    /// Teks antara dua posisi (baris, kolom), a <= b. (Semua ASCII, jadi indeks byte = kolom.)
+    pub fn text_range(&self, a: (usize, usize), b: (usize, usize)) -> String {
+        let mut out = String::new();
+        for y in a.0..=b.0.min(self.lines.len() - 1) {
+            let l = &self.lines[y];
+            let from = if y == a.0 { a.1.min(l.len()) } else { 0 };
+            let to = if y == b.0 { b.1.min(l.len()) } else { l.len() };
+            out.push_str(&l[from..to.max(from)]);
+            if y != b.0 {
+                out.push('\n');
+            }
+        }
+        out
+    }
+
+    /// Hapus teks antara dua posisi (a <= b); kursor pindah ke `a`.
+    pub fn delete_range(&mut self, a: (usize, usize), b: (usize, usize)) {
+        let last = self.lines.len() - 1;
+        let (a, b) = ((a.0.min(last), a.1), (b.0.min(last), b.1));
+        if a.0 == b.0 {
+            let l = &mut self.lines[a.0];
+            let (s, e) = (a.1.min(l.len()), b.1.min(l.len()));
+            if e > s {
+                l.replace_range(s..e, "");
+            }
+        } else {
+            let tail = {
+                let l = &self.lines[b.0];
+                String::from(&l[b.1.min(l.len())..])
+            };
+            let head = &mut self.lines[a.0];
+            head.truncate(a.1.min(head.len()));
+            head.push_str(&tail);
+            self.lines.drain(a.0 + 1..=b.0);
+        }
+        self.cy = a.0;
+        self.cx = a.1.min(self.cur_len());
+        self.dirty = true;
+    }
+
+    /// Teks baris kursor (untuk disalin), diakhiri baris baru.
+    pub fn line_text(&self) -> String {
+        format!("{}\n", self.lines[self.cy])
+    }
+
+    /// Hapus baris kursor dan kembalikan teksnya (untuk dipotong).
+    pub fn cut_line(&mut self) -> String {
+        let t = self.line_text();
+        if self.lines.len() == 1 {
+            self.lines[0].clear();
+        } else {
+            self.lines.remove(self.cy);
+            if self.cy >= self.lines.len() {
+                self.cy = self.lines.len() - 1;
+            }
+        }
+        self.clamp_x();
+        self.dirty = true;
+        t
+    }
+
+    /// Sisipkan teks (boleh banyak baris) di posisi kursor.
+    pub fn insert_text(&mut self, t: &str) {
+        for ch in t.chars() {
+            match ch {
+                '\n' => self.enter(),
+                '\t' => {
+                    for _ in 0..4 {
+                        self.insert(' ');
+                    }
+                }
+                c if c.is_ascii() && !c.is_control() => self.insert(c),
+                _ => {}
+            }
+        }
+    }
+
     pub fn to_text(&self) -> String {
         let mut data = String::new();
         if self.lines.len() == 1 && self.lines[0].is_empty() {
