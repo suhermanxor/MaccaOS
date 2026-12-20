@@ -1,3 +1,7 @@
+<img width="1611" height="976" alt="MACCAOS_ Intelligence Your Way" src="https://github.com/user-attachments/assets/27b38161-3b73-41c2-a435-5de4acab48f4" />
+
+<img width="1031" height="646" alt="939604929_30269603809289777_1278194721246353034_n" src="https://github.com/user-attachments/assets/e4b7afdb-fd2b-456d-8a24-9d98fe3c25fe" />
+
 # MaccaOS 🦀
 
 OS mainan berbasis Rust (x86_64), dibuat untuk senang-senang.
