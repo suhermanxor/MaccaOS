@@ -32,7 +32,8 @@ const MTA: u64 = 0x5200;
 const RAL0: u64 = 0x5400;
 const RAH0: u64 = 0x5404;
 
-const N: usize = 16;
+const RX_N: usize = 64; // ring RX besar: jendela TCP bisa mengirim banyak segmen sekaligus
+const TX_N: usize = 16;
 const BUF: u64 = 2048;
 
 unsafe fn r(a: u64) -> u32 {
@@ -124,7 +125,7 @@ impl E1000 {
             // ---- RX ----
             let rx_phys = memory::alloc_frame()?;
             let mut rx_buf = Vec::new();
-            for i in 0..N {
+            for i in 0..RX_N {
                 let frame = if i % 2 == 0 { memory::alloc_frame()? } else { 0 };
                 // dua buffer 2 KiB per frame
                 let base = if i % 2 == 0 { frame } else { (rx_buf[i - 1] - voff) + BUF };
@@ -135,15 +136,15 @@ impl E1000 {
             }
             w(mmio + RDBAL, rx_phys as u32);
             w(mmio + RDBAH, (rx_phys >> 32) as u32);
-            w(mmio + RDLEN, (N * 16) as u32);
+            w(mmio + RDLEN, (RX_N * 16) as u32);
             w(mmio + RDH, 0);
-            w(mmio + RDT, (N - 1) as u32);
+            w(mmio + RDT, (RX_N - 1) as u32);
             w(mmio + RCTL, (1 << 1) | (1 << 15) | (1 << 26)); // EN | BAM | SECRC
 
             // ---- TX ----
             let tx_phys = memory::alloc_frame()?;
             let mut tx_buf = Vec::new();
-            for i in 0..N {
+            for i in 0..TX_N {
                 let frame = if i % 2 == 0 { memory::alloc_frame()? } else { 0 };
                 let base = if i % 2 == 0 { frame } else { (tx_buf[i - 1] - voff) + BUF };
                 tx_buf.push(base + voff);
@@ -153,7 +154,7 @@ impl E1000 {
             }
             w(mmio + TDBAL, tx_phys as u32);
             w(mmio + TDBAH, (tx_phys >> 32) as u32);
-            w(mmio + TDLEN, (N * 16) as u32);
+            w(mmio + TDLEN, (TX_N * 16) as u32);
             w(mmio + TDH, 0);
             w(mmio + TDT, 0);
             w(mmio + TIPG, 0x0060_200A);
@@ -191,7 +192,7 @@ impl E1000 {
             // length (16 bit), cso, cmd = EOP | IFCS | RS, status = 0
             let hi: u64 = (len as u64) | (0x0Bu64 << 24);
             write_volatile(desc.add(1), hi);
-            self.tx_idx = (i + 1) % N;
+            self.tx_idx = (i + 1) % TX_N;
             w(self.mmio + TDT, self.tx_idx as u32);
         }
         Ok(())
@@ -211,7 +212,7 @@ impl E1000 {
             core::ptr::copy_nonoverlapping(self.rx_buf[i] as *const u8, v.as_mut_ptr(), v.len());
             write_volatile(desc.add(1), 0);
             w(self.mmio + RDT, i as u32);
-            self.rx_idx = (i + 1) % N;
+            self.rx_idx = (i + 1) % RX_N;
             Some(v)
         }
     }

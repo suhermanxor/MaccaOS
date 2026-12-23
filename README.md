@@ -79,7 +79,8 @@ isi flashdisk akan terhapus.
 | File | `cat`, `edit`, `touch`, `write`, `append`, `cp`, `mv`, `rm [-r]`, `df` |
 | Disk | `disk` (status), `disk scan` (diagnosis: apa yang terdeteksi dan kenapa), `sync`, `format yes` |
 | Tugas | `ps`, `kill <id>`, `sleep <detik>`, `count <n>`, `bg <sleep\|count\|ping ...>` |
-| Jaringan | `ifconfig [ip [gateway [mask]]]`, `arp`, `ping <ip> [jumlah]` |
+| Jaringan | `ifconfig [ip [gateway [mask]]]`, `dhcp`, `dns [ip]`, `arp`, `ping <ip\|nama> [jumlah]`, `nslookup <nama>` |
+| Web | `curl [-i] <url>`, `wget <url> [berkas]`, `web <url\|nomor tautan>` (hanya `http://`) |
 
 Path boleh absolut (`/home/a.txt`) atau relatif (`../tmp`, `./a.txt`). `cp` dan `mv` ke
 folder yang sudah ada otomatis memasukkan file ke dalamnya; `mv` juga bisa memindah folder.
@@ -255,20 +256,54 @@ yang lain; lihat keduanya di **Monitor Tugas**. Di shell teks: `bg count 10` men
 
 ## Jaringan
 
-Driver **Intel e1000** (kartu default QEMU; keluarga 8254x) dengan polling, dan tumpukan minimal: Ethernet, **ARP**, **IPv4**, **ICMP echo**.
-Konfigurasi statis untuk jaringan bawaan QEMU: IP `10.0.2.15`, gateway `10.0.2.2` (ubah dengan `ifconfig <ip> <gateway> [mask]`).
+Driver **Intel e1000** (kartu default QEMU; keluarga 8254x) dengan polling, dan tumpukan jaringan minimal: Ethernet, **ARP**, **IPv4**,
+**ICMP echo**, **UDP**, klien **DHCP**, dan resolver **DNS** (rekaman A). Konfigurasi awal statis untuk jaringan bawaan QEMU:
+IP `10.0.2.15`, gateway `10.0.2.2`, DNS `10.0.2.3`.
 
 ```
-ifconfig            # MAC, IP, link, jumlah paket
-arp                 # tabel ARP
-ping 10.0.2.2       # ping gateway (4 kali); ping <ip> <jumlah>
+ifconfig                 # MAC, IP, link, DNS, jumlah paket
+ifconfig <ip> <gw> [mask]  # atur alamat manual
+dhcp                     # ambil IP, mask, gateway, DNS dari server DHCP
+dns [ip]                 # lihat / atur server DNS
+arp                      # tabel ARP
+ping 10.0.2.2            # ping gateway (4 kali); ping <ip|nama> <jumlah>
+ping example.com         # nama diterjemahkan lewat DNS dulu
+nslookup example.com     # hanya terjemahan nama -> IP
 ```
 
-`cargo run` otomatis menambah `-nic user,model=e1000` (matikan dengan `--no-net`). Mengetes ping ke internet lewat QEMU user-mode networking
-bergantung pada host (ICMP ke luar sering dibatasi); ping ke `10.0.2.2` seharusnya selalu berhasil.
+`cargo run` otomatis menambah `-nic user,model=e1000` (matikan dengan `--no-net`). Di QEMU user-mode networking, `dhcp` mengembalikan
+alamat yang sama dengan default, dan `nslookup`/`ping nama` memakai DNS host. Ping ke internet bergantung pada host (ICMP keluar sering dibatasi);
+ping ke `10.0.2.2` seharusnya selalu berhasil. Untuk memakai DHCP otomatis saat boot, ubah `NET_DHCP` di `kernel/src/main.rs`.
 
-**Batasan:** belum ada DHCP, UDP, TCP, atau DNS (jadi ping hanya ke alamat IP); hanya e1000 (bukan e1000e, Realtek, WiFi); tanpa interrupt
-(paket diproses saat loop utama berjalan); di PC asli hanya berguna kalau kartunya keluarga 8254x.
+### TCP, HTTP, dan penjelajah teks
+
+**TCP (sisi klien)** di `net.rs`: handshake tiga arah, nomor urut melingkar 32 bit, ACK kumulatif, segmen hanya diterima berurutan (yang di luar
+urutan memicu ACK ganda), **retransmisi** dengan RTO berlipat ganda (maks 6 kali, lalu koneksi gagal), jendela terima 16 KiB yang diiklankan,
+jendela kirim mengikuti jendela lawan dan jendela kemacetan sederhana (mulai 2 segmen, tumbuh sampai 8), opsi MSS, serta penutupan lengkap (FIN, TIME_WAIT).
+Logikanya diuji dengan simulasi terhadap jaringan yang menjatuhkan, menunda, dan mengacak paket (lihat bagian pengujian di bawah).
+
+**Klien HTTP/1.1** (`http.rs`): GET, pengalihan otomatis (maks 5), `Content-Length`, dan `Transfer-Encoding: chunked`.
+
+```
+curl http://10.0.2.2:8000/        # badan halaman sebagai teks (maks 64 KiB); curl -i menampilkan header
+wget http://10.0.2.2:8000/data.txt   # simpan ke RAM disk (maks 400 KiB); nama berkas opsional
+web  http://example.com/          # penjelajah teks: judul, teks, tautan bernomor [1] [2] ...
+web 2                             # buka tautan nomor 2 dari halaman terakhir
+```
+
+`html.rs` menyaji HTML jadi teks: membuang `<script>`/`<style>`/komentar, tag blok jadi baris baru, daftar jadi `* `, tabel jadi `A | B`, gambar
+jadi `[gambar: alt]`, entitas (`&amp;`, `&#8217;`, ...) jadi ASCII. Karakter non-ASCII tampil sebagai `?`.
+
+**Cara mengetes tanpa internet** (paling andal): di komputer host jalankan `python -m http.server 8000` di sebuah folder berisi beberapa berkas
+(boleh ada `index.html`), lalu di MaccaOS (QEMU) `curl http://10.0.2.2:8000/`, `web http://10.0.2.2:8000/`, dan `wget http://10.0.2.2:8000/NAMA_BERKAS`.
+Untuk internet: `curl http://example.com` atau `web http://info.cern.ch`.
+
+**Batas penting: belum ada HTTPS (TLS).** Sebagian besar situs modern mengalihkan `http://` ke `https://`, dan MaccaOS menjawab pengalihan itu dengan
+pesan "HTTPS belum didukung". Itu bukan kegagalan jaringan. TLS (kriptografi, sertifikat) adalah pekerjaan jauh lebih besar dan sengaja belum dikerjakan.
+
+**Batasan jaringan lain:** belum ada TCP sisi server/`listen`, IPv6, pembaruan sewa DHCP (lease tidak diperpanjang), cache DNS, atau respons DNS
+yang terpotong (>512 byte); hanya e1000 (bukan e1000e, Realtek, WiFi); tanpa interrupt (paket diproses saat loop utama berjalan); di PC asli
+hanya berguna kalau kartunya keluarga 8254x.
 
 ## 4. Struktur proyek
 
@@ -311,7 +346,9 @@ maccaos/
         ├── settings.rs    pengaturan tersimpan di /settings.cfg (warna aksen, zona waktu)
         ├── sched.rs       penjadwal tugas kooperatif (context switch, capture output per tugas)
         ├── e1000.rs       driver kartu jaringan Intel e1000
-        ├── net.rs         Ethernet + ARP + IPv4 + ICMP (ping), konfigurasi statis
+        ├── net.rs         Ethernet + ARP + IPv4 + ICMP (ping) + UDP + DHCP + DNS + TCP (klien)
+        ├── http.rs        klien HTTP/1.1 + perintah curl, wget, web
+        ├── html.rs        penyaji HTML -> teks dengan tautan bernomor
         ├── power.rs       reboot (ACPI, 8042, 0xCF9, triple fault) dan poweroff (ACPI S5)
         └── shell.rs       shell dan semua perintah
 ```
@@ -337,6 +374,9 @@ harus tepat `LOGO_W * LOGO_H * 3` byte.
 | Animasi lambat | Pastikan memakai `cargo run` (profil dev sudah `opt-level = 3`) |
 | Keyboard tidak merespons | Klik jendela QEMU. Di hardware asli, USB keyboard butuh emulasi PS/2 |
 | `poweroff` / menu Matikan tidak mematikan PC asli | Memakai ACPI S5 (membaca objek `_S5_` di DSDT) lalu port emulator sebagai cadangan; tidak semua firmware didukung. Kabari tipe PC-nya |
+| `curl`/`web` menjawab "HTTPS belum didukung" | Situs mengalihkan ke https://. Pakai situs yang melayani http:// biasa, atau server lokal (`python -m http.server 8000` di host, lalu `http://10.0.2.2:8000/`) |
+| `curl`/`wget` "koneksi gagal" atau "timeout" | Uji dulu `ping 10.0.2.2` dan `nslookup`. Pastikan server di host mendengarkan di semua antarmuka (python http.server default-nya begitu) |
+| `ping nama` gagal "tidak bisa menemukan host" | Cek `dns` (alamat server DNS harus terjangkau) dan `ifconfig`. Coba `dhcp`, atau `dns 8.8.8.8`; uji dulu `ping 10.0.2.2` |
 | `ping` tidak ada balasan / `Tidak ada balasan ARP` | Cek `ifconfig` (link harus naik, IP harus satu jaringan dengan gateway). Di QEMU gunakan `ping 10.0.2.2`; jangan memakai `--no-net` |
 | Terminal terasa macet pada satu perintah | Tugas kooperatif: perintah yang tidak pernah `sleep`/`yield` membekukan GUI sampai selesai (mis. `usb on yes`, beberapa detik). Hentikan dengan Ctrl+C hanya berlaku untuk perintah yang memeriksa pembatalan |
 | `Disk data: tidak ada` padahal ada disk | Di QEMU pastikan tidak memakai `--no-disk`. Di PC asli: disk harus ATA/IDE atau SATA (AHCI) dan **kosong total**; disk berisi partisi sengaja diabaikan. NVMe belum didukung; USB perlu `usb on yes` |
@@ -358,3 +398,18 @@ harus tepat `LOGO_W * LOGO_H * 3` byte.
 
 Tab-completion nama file, multitasking kooperatif
 (`async/await`), frame allocator bitmap, driver disk (virtio-blk/ATA).
+
+
+## Pengujian logika yang bisa dijalankan tanpa mesin
+
+Folder `tests/` berisi simulasi Python yang menyalin algoritma Rust dan mengujinya (kode kernel sendiri tidak bisa dijalankan di luar QEMU/PC):
+
+```
+python tests/tcpsim.py      # klien TCP vs server independen, jaringan menjatuhkan/menunda/mengacak paket (384 skenario)
+python tests/check3.py      # nomor urut melingkar (ISS dekat 2^32) + half-close (288 skenario)
+python tests/check2.py      # periksa paket benar-benar hilang + uji mutasi (simulasi harus gagal kalau logika dirusak)
+python tests/httptest.py    # parse URL, tautan relatif, dechunk, entitas, penyaji HTML
+python tests/lexcheck.py    # pemeriksa kurung seimbang untuk semua berkas .rs (mengenali string, karakter, komentar)
+```
+
+Simulasi ini membuktikan **logika**, bukan bahwa kode Rust bebas error compile atau benar di perangkat keras sungguhan.

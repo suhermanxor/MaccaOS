@@ -1,6 +1,6 @@
 use crate::allocator::ALLOCATOR;
 use crate::fs::{join, resolve, FsError, Kind, RamFs, FS, MAX_TOTAL};
-use crate::{console, editor, gui, input, mouse, mousetest, net, persist, power, rtc, sched, splash, timer, usb};
+use crate::{console, editor, gui, http, input, mouse, mousetest, net, persist, power, rtc, sched, splash, timer, usb};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -86,7 +86,7 @@ fn tree(fs: &RamFs, path: &str, prefix: &str) {
 
 /// Perintah yang tidak butuh RAM disk dan boleh menunggu (tidur/yield). Dijalankan TANPA memegang
 /// lock FS, supaya tugas lain tidak terkunci. Mengembalikan true kalau `line` termasuk perintah ini.
-pub fn execute_nofs(line: &str) -> bool {
+pub fn execute_nofs(line: &str, cwd: &str) -> bool {
     let mut parts = line.split_whitespace();
     let Some(cmd) = parts.next() else { return false };
     let (a, b, c) = (parts.next(), parts.next(), parts.next());
@@ -129,21 +129,47 @@ pub fn execute_nofs(line: &str) -> bool {
         "bg" => {
             let rest = String::from(args_after(line, 1));
             let first = String::from(rest.split_whitespace().next().unwrap_or(""));
-            if matches!(first.as_str(), "sleep" | "count" | "ping") {
+            if matches!(first.as_str(), "sleep" | "count" | "ping" | "curl" | "wget" | "web") {
+                let cwd0 = String::from(cwd);
                 let id = sched::spawn(&first, move || {
-                    execute_nofs(&rest);
+                    execute_nofs(&rest, &cwd0);
                 });
                 println!("Tugas latar belakang #{} dimulai (lihat: ps)", id);
             } else {
-                println!("pakai: bg <sleep|count|ping ...>");
+                println!("pakai: bg <sleep|count|ping|curl|wget|web ...>");
             }
         }
-        "ping" => match a.and_then(net::parse_ip) {
-            Some(ip) => {
-                let n = b.and_then(|x| x.parse::<u32>().ok()).unwrap_or(4).clamp(1, 100);
-                net::ping(ip, n);
-            }
-            None => println!("pakai: ping <ip> [jumlah]   (contoh: ping 10.0.2.2)"),
+        "ping" => match a {
+            Some(host) => match net::resolve_host(host) {
+                Some(ip) => {
+                    if net::parse_ip(host).is_none() {
+                        println!("{} -> {}", host, net::fmt_ip(ip));
+                    }
+                    let n = b.and_then(|x| x.parse::<u32>().ok()).unwrap_or(4).clamp(1, 100);
+                    net::ping(ip, n);
+                }
+                None => println!("Tidak bisa menemukan host \"{}\" (cek: dns, ifconfig)", host),
+            },
+            None => println!("pakai: ping <ip|nama> [jumlah]   (contoh: ping 10.0.2.2, ping example.com)"),
+        },
+        "nslookup" | "dig" => match a {
+            Some(host) => match net::resolve_host(host) {
+                Some(ip) => println!("{} -> {}", host, net::fmt_ip(ip)),
+                None => println!("Tidak ada jawaban untuk \"{}\" (cek: dns, ifconfig)", host),
+            },
+            None => println!("pakai: nslookup <nama>"),
+        },
+        "dhcp" => {
+            println!("Meminta konfigurasi dari server DHCP...");
+            println!("{}", net::dhcp());
+        }
+        "dns" => match a {
+            Some(ip_s) => match net::parse_ip(ip_s) {
+                Some(ip) if net::set_dns(ip) => println!("Server DNS: {}", net::fmt_ip(ip)),
+                Some(_) => println!("Tidak ada antarmuka jaringan."),
+                None => println!("pakai: dns [ip]"),
+            },
+            None => println!("{}", net::status()),
         },
         "ifconfig" | "ip" => match a {
             None => println!("{}", net::status()),
@@ -159,6 +185,25 @@ pub fn execute_nofs(line: &str) -> bool {
             },
         },
         "arp" => println!("{}", net::arp_table()),
+        "curl" => {
+            let (headers, url) = if a == Some("-i") { (true, b) } else { (false, a) };
+            match url {
+                Some(u) => http::curl(u, headers),
+                None => println!("pakai: curl [-i] <http://alamat>   (HTTPS belum didukung)"),
+            }
+        }
+        "wget" => match a {
+            Some(u) => http::wget(u, b, cwd),
+            None => println!("pakai: wget <http://alamat> [nama-berkas]"),
+        },
+        "web" => match a {
+            Some(x) if x.chars().all(|c| c.is_ascii_digit()) => match x.parse::<usize>().ok().and_then(http::link) {
+                Some(u) => http::browse(&u),
+                None => println!("Tautan [{}] tidak ada (buka halaman dulu: web <alamat>)", x),
+            },
+            Some(u) => http::browse(u),
+            None => println!("pakai: web <http://alamat> | web <nomor tautan>"),
+        },
         _ => return false,
     }
     true
@@ -167,7 +212,7 @@ pub fn execute_nofs(line: &str) -> bool {
 /// Dipakai jendela Terminal (dalam tugas sendiri): perintah yang bisa menunggu jalan tanpa lock FS,
 /// sisanya lewat `execute` dengan lock FS.
 pub fn run_task_command(line: &str, ram_mib: u64, history: &[String], cwd: &mut String) {
-    if execute_nofs(line) {
+    if execute_nofs(line, cwd) {
         return;
     }
     let mut fs = FS.lock();
@@ -195,7 +240,7 @@ pub fn run(ram_mib: u64) -> ! {
                 if cmd.split_whitespace().next() == Some("gui") {
                     // GUI memakai FS sendiri: jangan menahan lock-nya di sini
                     gui::launch(ram_mib);
-                } else if execute_nofs(&cmd) {
+                } else if execute_nofs(&cmd, &cwd) {
                     // sudah ditangani tanpa memegang lock RAM disk
                 } else {
                     let mut fs = FS.lock();
@@ -254,7 +299,8 @@ pub fn execute(line: &str, ram_mib: u64, history: &[String], fs: &mut RamFs, cwd
             println!("File   : cat, edit, touch, write, append, cp, mv, rm [-r], df");
             println!("Disk   : disk [scan], sync (simpan sekarang), format yes, usb [on]");
             println!("Tugas  : ps, kill <id>, sleep <detik>, count <n>, bg <sleep|count|ping ...>");
-            println!("Jaringan: ifconfig [ip [gateway [mask]]], arp, ping <ip> [jumlah]");
+            println!("Jaringan: ifconfig [ip [gateway [mask]]], dhcp, dns [ip], arp, ping <ip|nama> [n], nslookup <nama>");
+            println!("Web    : curl [-i] <url>, wget <url> [berkas], web <url|nomor>   (http:// saja)");
         }
         "clear" => console::clear(),
         "echo" => println!("{}", args_after(line, 1)),

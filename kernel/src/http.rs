@@ -1,0 +1,403 @@
+//! Klien HTTP/1.1 sederhana di atas TCP: hanya `http://` (belum ada TLS/HTTPS). Mendukung
+//! GET, pengalihan (301/302/303/307/308), Content-Length, dan Transfer-Encoding: chunked.
+//! Perintah: `curl`, `wget`, dan `web` (penjelajah teks dengan tautan bernomor).
+
+use crate::html;
+use crate::net::{self, TcpRead};
+use crate::{sched, timer};
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+use spin::Mutex;
+
+pub struct Url {
+    pub host: String,
+    pub port: u16,
+    pub path: String,
+}
+
+impl Url {
+    pub fn display(&self) -> String {
+        if self.port == 80 {
+            format!("http://{}{}", self.host, self.path)
+        } else {
+            format!("http://{}:{}{}", self.host, self.port, self.path)
+        }
+    }
+
+    fn origin(&self) -> String {
+        if self.port == 80 {
+            format!("http://{}", self.host)
+        } else {
+            format!("http://{}:{}", self.host, self.port)
+        }
+    }
+}
+
+pub fn parse_url(s: &str) -> Result<Url, &'static str> {
+    let s = s.trim();
+    let rest = if let Some(r) = s.strip_prefix("http://") {
+        r
+    } else if s.starts_with("https://") {
+        return Err("HTTPS belum didukung (butuh TLS); coba alamat yang berawalan http://");
+    } else if s.contains("://") {
+        return Err("skema URL tidak didukung (hanya http://)");
+    } else {
+        s
+    };
+    let (hostport, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    let path = path.split('#').next().unwrap_or("/");
+    let (host, port) = match hostport.rsplit_once(':') {
+        Some((h, p)) => (h, p.parse::<u16>().map_err(|_| "nomor port tidak valid")?),
+        None => (hostport, 80),
+    };
+    if host.is_empty() {
+        return Err("host kosong");
+    }
+    Ok(Url { host: String::from(host), port, path: String::from(path) })
+}
+
+/// Gabungkan `href` (absolut, `//host`, `/path`, atau relatif) dengan URL dasar. None untuk tautan
+/// yang bukan halaman (anchor, mailto:, javascript:, ...).
+pub fn join_url(base: &Url, href: &str) -> Option<String> {
+    let h = href.trim();
+    if h.is_empty() || h.starts_with('#') || ["mailto:", "javascript:", "tel:", "data:"].iter().any(|p| h.starts_with(p)) {
+        return None;
+    }
+    let h = h.split('#').next().unwrap_or(h);
+    if h.starts_with("http://") || h.starts_with("https://") {
+        return Some(String::from(h));
+    }
+    if let Some(rest) = h.strip_prefix("//") {
+        return Some(format!("http://{}", rest));
+    }
+    if h.starts_with('/') {
+        return Some(format!("{}{}", base.origin(), h));
+    }
+    let base_path = base.path.split('?').next().unwrap_or("/");
+    let dir = match base_path.rfind('/') {
+        Some(i) => &base_path[..=i],
+        None => "/",
+    };
+    let (hp, q) = match h.split_once('?') {
+        Some((a, b)) => (a, Some(b)),
+        None => (h, None),
+    };
+    let combined = format!("{}{}", dir, hp);
+    let trailing = combined.ends_with('/') || combined.ends_with("/.") || combined.ends_with("/..");
+    let mut out: Vec<&str> = Vec::new();
+    for seg in combined.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                out.pop();
+            }
+            s => out.push(s),
+        }
+    }
+    let mut p = String::from("/");
+    p.push_str(&out.join("/"));
+    if trailing && !p.ends_with('/') {
+        p.push('/');
+    }
+    if let Some(q) = q {
+        p.push('?');
+        p.push_str(q);
+    }
+    Some(format!("{}{}", base.origin(), p))
+}
+
+pub struct Response {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+    pub url: String,
+    pub truncated: bool,
+}
+
+fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+fn parse_head(head: &[u8]) -> Option<(u16, Vec<(String, String)>)> {
+    let text = String::from_utf8_lossy(head);
+    let mut lines = text.split("\r\n");
+    let mut parts = lines.next()?.split_whitespace();
+    if !parts.next()?.starts_with("HTTP/") {
+        return None;
+    }
+    let status: u16 = parts.next()?.parse().ok()?;
+    let mut headers = Vec::new();
+    for l in lines {
+        if let Some((k, v)) = l.split_once(':') {
+            headers.push((k.trim().to_ascii_lowercase(), String::from(v.trim())));
+        }
+    }
+    Some((status, headers))
+}
+
+fn header<'a>(h: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    h.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
+}
+
+/// Susun ulang badan "chunked" (ukuran heksadesimal + data, diakhiri chunk berukuran 0).
+fn dechunk(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < raw.len() {
+        let Some(p) = find(&raw[i..], b"\r\n") else { break };
+        let line = String::from_utf8_lossy(&raw[i..i + p]);
+        let size = match usize::from_str_radix(line.split(';').next().unwrap_or("").trim(), 16) {
+            Ok(n) => n,
+            Err(_) => break,
+        };
+        i += p + 2;
+        if size == 0 {
+            break;
+        }
+        if i + size > raw.len() {
+            out.extend_from_slice(&raw[i..]); // terpotong: ambil yang ada
+            break;
+        }
+        out.extend_from_slice(&raw[i..i + size]);
+        i += size + 2; // lewati CRLF penutup chunk
+    }
+    out
+}
+
+fn fetch(u: &Url, ip: [u8; 4], max_body: usize) -> Result<Response, String> {
+    let id = net::tcp_connect(ip, u.port, 8000).map_err(String::from)?;
+    let host_hdr = if u.port == 80 { u.host.clone() } else { format!("{}:{}", u.host, u.port) };
+    let req = format!(
+        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: MaccaOS/0.1\r\nAccept: */*\r\nConnection: close\r\n\r\n",
+        u.path, host_hdr
+    );
+    if let Err(e) = net::tcp_write(id, req.as_bytes()) {
+        net::tcp_close(id);
+        return Err(String::from(e));
+    }
+
+    let mut raw: Vec<u8> = Vec::new();
+    let mut head: Option<(usize, u16, Vec<(String, String)>)> = None;
+    let (mut content_len, mut chunked): (Option<usize>, bool) = (None, false);
+    let mut err: Option<String> = None;
+    let t_start = timer::ticks();
+
+    loop {
+        match net::tcp_read(id, &mut raw, 6000) {
+            TcpRead::Data => {}
+            TcpRead::Eof => break,
+            TcpRead::Timeout => {
+                if head.is_none() {
+                    err = Some(String::from("timeout menunggu jawaban server"));
+                }
+                break;
+            }
+            TcpRead::Error(e) => {
+                if head.is_none() && raw.is_empty() {
+                    err = Some(String::from(e));
+                }
+                break;
+            }
+        }
+        if head.is_none() {
+            if let Some(p) = find(&raw, b"\r\n\r\n") {
+                match parse_head(&raw[..p]) {
+                    Some((st, h)) => {
+                        content_len = header(&h, "content-length").and_then(|v| v.trim().parse::<usize>().ok());
+                        chunked = header(&h, "transfer-encoding").map_or(false, |v| v.to_ascii_lowercase().contains("chunked"));
+                        head = Some((p + 4, st, h));
+                    }
+                    None => {
+                        err = Some(String::from("jawaban server bukan HTTP"));
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some((he, _, _)) = &head {
+            let body_len = raw.len() - *he;
+            if content_len.map_or(false, |cl| body_len >= cl) || (chunked && raw.ends_with(b"0\r\n\r\n")) || body_len > max_body + 4096 {
+                break;
+            }
+        }
+        if sched::cancelled() {
+            err = Some(String::from("dibatalkan"));
+            break;
+        }
+        if timer::ticks().wrapping_sub(t_start) > 6000 {
+            err = Some(String::from("waktu unduh habis (60 detik)"));
+            break;
+        }
+    }
+    net::tcp_close(id);
+    if let Some(e) = err {
+        return Err(e);
+    }
+    let Some((he, status, headers)) = head else {
+        return Err(String::from("tidak ada jawaban dari server"));
+    };
+    let mut body = raw[he..].to_vec();
+    if chunked {
+        body = dechunk(&body);
+    } else if let Some(cl) = content_len {
+        body.truncate(cl);
+    }
+    let truncated = body.len() > max_body;
+    if truncated {
+        body.truncate(max_body);
+    }
+    Ok(Response { status, headers, body, url: u.display(), truncated })
+}
+
+/// GET dengan pengalihan otomatis (maks 5). `max_body` = batas ukuran badan yang disimpan.
+pub fn get(url: &str, max_body: usize) -> Result<Response, String> {
+    let mut cur = String::from(url);
+    for hop in 0..6 {
+        let u = parse_url(&cur).map_err(String::from)?;
+        let ip = net::resolve_host(&u.host).ok_or_else(|| format!("tidak bisa menemukan host {} (cek: dns, ifconfig)", u.host))?;
+        let r = fetch(&u, ip, max_body)?;
+        if matches!(r.status, 301 | 302 | 303 | 307 | 308) {
+            if let Some(loc) = header(&r.headers, "location") {
+                if hop == 5 {
+                    return Err(String::from("terlalu banyak pengalihan"));
+                }
+                match join_url(&u, loc) {
+                    Some(next) => {
+                        println!("-> {}", next);
+                        cur = next;
+                        continue;
+                    }
+                    None => return Err(format!("pengalihan ke alamat tidak dikenal: {}", loc)),
+                }
+            }
+        }
+        return Ok(r);
+    }
+    Err(String::from("terlalu banyak pengalihan"))
+}
+
+/// Ubah byte jadi teks ASCII yang aman ditampilkan (karakter non-ASCII jadi '?').
+pub fn to_text(b: &[u8]) -> String {
+    let s = String::from_utf8_lossy(b);
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\n' => out.push('\n'),
+            '\r' => {}
+            '\t' => out.push_str("    "),
+            c if c.is_ascii() && !c.is_control() => out.push(c),
+            _ => out.push('?'),
+        }
+    }
+    out
+}
+
+// ============================ perintah ============================
+
+/// `curl [-i] <url>`: tampilkan badan (maks 64 KiB) sebagai teks.
+pub fn curl(url: &str, show_headers: bool) {
+    let r = match get(url, 64 * 1024) {
+        Ok(r) => r,
+        Err(e) => {
+            println!("curl: {}", e);
+            return;
+        }
+    };
+    println!("HTTP {} ({} byte{})", r.status, r.body.len(), if r.truncated { ", terpotong" } else { "" });
+    if show_headers {
+        for (k, v) in &r.headers {
+            println!("{}: {}", k, v);
+        }
+        println!();
+    }
+    let t = to_text(&r.body);
+    print!("{}", t);
+    if !t.ends_with('\n') {
+        println!();
+    }
+}
+
+fn default_name(url: &str) -> String {
+    let path = url.trim_start_matches("http://").split('?').next().unwrap_or("");
+    let seg = path.split_once('/').map_or("", |(_, p)| p).rsplit('/').next().unwrap_or("");
+    if seg.is_empty() || !crate::fs::valid_name(seg) {
+        String::from("index.html")
+    } else {
+        String::from(seg)
+    }
+}
+
+/// `wget <url> [nama-berkas]`: unduh (maks 400 KiB) dan simpan ke RAM disk.
+pub fn wget(url: &str, name: Option<&str>, cwd: &str) {
+    println!("Mengunduh {} ...", url);
+    let r = match get(url, 400 * 1024) {
+        Ok(r) => r,
+        Err(e) => {
+            println!("wget: {}", e);
+            return;
+        }
+    };
+    if r.status != 200 {
+        println!("wget: server menjawab HTTP {}", r.status);
+        return;
+    }
+    let fname = name.map(String::from).unwrap_or_else(|| default_name(&r.url));
+    let path = match crate::fs::resolve(cwd, &fname) {
+        Ok(p) => p,
+        Err(e) => {
+            println!("wget: nama berkas: {}", e.msg());
+            return;
+        }
+    };
+    let res = crate::fs::FS.lock().write(&path, &r.body); // lock dipegang sebentar, setelah unduhan selesai
+    match res {
+        Ok(()) => println!("Tersimpan {} byte ke {}{}", r.body.len(), path, if r.truncated { " (terpotong di 400 KiB)" } else { "" }),
+        Err(e) => println!("wget: gagal menyimpan: {}", e.msg()),
+    }
+}
+
+/// Tautan dari halaman terakhir yang dibuka dengan `web`.
+static LAST_LINKS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Alamat tautan bernomor `n` (mulai dari 1) dari halaman `web` terakhir.
+pub fn link(n: usize) -> Option<String> {
+    LAST_LINKS.lock().get(n.wrapping_sub(1)).cloned()
+}
+
+/// `web <url>`: ambil halaman dan tampilkan sebagai teks dengan tautan bernomor.
+pub fn browse(url: &str) {
+    let r = match get(url, 160 * 1024) {
+        Ok(r) => r,
+        Err(e) => {
+            println!("web: {}", e);
+            return;
+        }
+    };
+    let ctype = header(&r.headers, "content-type").unwrap_or("");
+    let text = to_text(&r.body);
+    let is_html = ctype.contains("html") || text.trim_start().starts_with('<');
+    println!("[HTTP {}] {}{}", r.status, r.url, if r.truncated { "  (terpotong)" } else { "" });
+    if !is_html {
+        LAST_LINKS.lock().clear();
+        println!("{}", text);
+        return;
+    }
+    let base = match parse_url(&r.url) {
+        Ok(b) => b,
+        Err(_) => return,
+    };
+    let page = html::render(&text, &base);
+    println!("== {} ==", if page.title.is_empty() { r.url.as_str() } else { page.title.as_str() });
+    println!("{}", page.text);
+    if !page.links.is_empty() {
+        println!("\nTautan (buka dengan: web <nomor>):");
+        for (i, l) in page.links.iter().enumerate() {
+            println!("[{}] {}", i + 1, l);
+        }
+    }
+    *LAST_LINKS.lock() = page.links;
+}

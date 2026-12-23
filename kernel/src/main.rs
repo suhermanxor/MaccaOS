@@ -3,6 +3,7 @@
 #![feature(abi_x86_interrupt)]
 
 extern crate alloc;
+use alloc::format;
 
 // console harus dideklarasikan pertama: macro print!/println! dipakai modul lain
 #[macro_use]
@@ -19,6 +20,8 @@ mod fs;
 mod gdt;
 mod gfx;
 mod gui;
+mod html;
+mod http;
 mod input;
 mod interrupts;
 mod memory;
@@ -53,6 +56,10 @@ const GUI_AUTOSTART: bool = true;
 /// belum teruji di semua PC. Cara aman: ketik `usb on yes` dulu; kalau keyboard/mouse USB tetap
 /// berfungsi sesudahnya, baru ubah ini jadi true.
 const USB_AUTOINIT: bool = false;
+
+/// Minta alamat IP lewat DHCP otomatis saat boot (butuh server DHCP; menunggu beberapa detik kalau tidak ada).
+/// Default mati: konfigurasi awal statis cocok untuk QEMU. Alternatifnya, ketik `dhcp` kapan saja.
+const NET_DHCP: bool = false;
 use x86_64::VirtAddr;
 
 pub static BOOTLOADER_CONFIG: BootloaderConfig = {
@@ -113,6 +120,12 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     }
     settings::load(); // zona waktu + warna aksen yang tersimpan
     let (net_ok, net_msg) = net::init(); // kartu jaringan e1000 (kalau ada)
+    let net_msg = if NET_DHCP && net::available() {
+        let r = net::dhcp();
+        format!("{} | {}", net_msg, r.lines().next().unwrap_or(""))
+    } else {
+        net_msg
+    };
 
     console::with_framebuffer(|buf, info| splash::run(buf, info));
     console::clear();
