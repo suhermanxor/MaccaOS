@@ -9,6 +9,16 @@ pub fn char_w() -> usize {
     get_raster_width(FontWeight::Regular, RasterHeight::Size16)
 }
 
+/// Urutan byte satu piksel sesuai format framebuffer.
+fn encode(format: PixelFormat, c: Rgb) -> [u8; 4] {
+    match format {
+        PixelFormat::Rgb => [c.0, c.1, c.2, 0],
+        PixelFormat::Bgr => [c.2, c.1, c.0, 0],
+        PixelFormat::U8 => [((c.0 as u16 + c.1 as u16 + c.2 as u16) / 3) as u8, 0, 0, 0],
+        _ => [0; 4],
+    }
+}
+
 pub struct Surface<'a> {
     pub buf: &'a mut [u8],
     pub info: FrameBufferInfo,
@@ -44,12 +54,7 @@ impl<'a> Surface<'a> {
     }
 
     fn pixel_bytes(&self, c: Rgb) -> [u8; 4] {
-        match self.info.pixel_format {
-            PixelFormat::Rgb => [c.0, c.1, c.2, 0],
-            PixelFormat::Bgr => [c.2, c.1, c.0, 0],
-            PixelFormat::U8 => [((c.0 as u16 + c.1 as u16 + c.2 as u16) / 3) as u8, 0, 0, 0],
-            _ => [0; 4],
-        }
+        encode(self.info.pixel_format, c)
     }
 
     pub fn put(&mut self, x: usize, y: usize, c: Rgb) {
@@ -79,6 +84,28 @@ impl<'a> Surface<'a> {
     pub fn put_i(&mut self, x: i32, y: i32, c: Rgb) {
         if x >= 0 && y >= 0 {
             self.put(x as usize, y as usize, c);
+        }
+    }
+
+    /// Salin blok piksel RGB (3 byte per piksel, `stride` byte per baris), dipotong oleh clip.
+    pub fn blit_rgb(&mut self, x: i32, y: i32, w: usize, h: usize, rgb: &[u8], stride: usize) {
+        let bpp = self.info.bytes_per_pixel;
+        let n = bpp.min(4);
+        let format = self.info.pixel_format;
+        let x0 = (x.max(0) as usize).max(self.clip.0);
+        let y0 = (y.max(0) as usize).max(self.clip.1);
+        let x1 = ((x + w as i32).max(0) as usize).min(self.clip.2);
+        let y1 = ((y + h as i32).max(0) as usize).min(self.clip.3);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        for yy in y0..y1 {
+            let src = (yy as i32 - y) as usize * stride + (x0 as i32 - x) as usize * 3;
+            let d = self.offset(x0, yy);
+            let row = &mut self.buf[d..d + (x1 - x0) * bpp];
+            for (out, p) in row.chunks_exact_mut(bpp).zip(rgb[src..].chunks_exact(3)) {
+                out[..n].copy_from_slice(&encode(format, (p[0], p[1], p[2]))[..n]);
+            }
         }
     }
 

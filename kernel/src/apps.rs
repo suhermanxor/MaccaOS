@@ -803,6 +803,7 @@ pub struct Browser {
     cols: usize,
     scroll: usize,
     job: Option<u32>,
+    image_job: Option<u32>, // pemuatan gambar halaman yang sedang tampil
     status: String,
     forms: Vec<html::FormDef>,
     fields: Vec<html::FieldDef>,
@@ -827,6 +828,7 @@ impl Browser {
             cols: 60,
             scroll: 0,
             job: None,
+            image_job: None,
             status: String::from("Siap"),
             forms: Vec::new(),
             fields: Vec::new(),
@@ -863,6 +865,7 @@ impl Browser {
             sched::kill(id);
             sched::detach(id);
         }
+        self.stop_images();
         if push && !self.cur.is_empty() && self.history.last() != Some(&self.cur) {
             self.history.push(self.cur.clone());
         }
@@ -899,6 +902,14 @@ impl Browser {
         self.scroll = 0;
         self.status = format!("{}  |  {} tautan", title, self.links.len());
         self.relayout();
+    }
+
+    fn stop_images(&mut self) {
+        if let Some(id) = self.image_job.take() {
+            sched::kill(id);
+            sched::detach(id);
+            http::take_images(id); // buang yang belum sempat diambil
+        }
     }
 
     fn relayout(&mut self) {
@@ -1018,7 +1029,11 @@ impl Browser {
                 self.links = r.links;
                 self.forms = r.forms;
                 self.fields = r.fields;
-                self.pictures = r.pictures;
+                let (sources, alts): (Vec<String>, Vec<String>) = r.images.into_iter().unzip();
+                self.pictures = alts.into_iter().map(|alt| Picture { alt, img: None }).collect();
+                if !sources.is_empty() {
+                    self.image_job = Some(sched::spawn_owned("gambar", move || http::load_images(sources)));
+                }
             }
         }
         self.widths = self.fields.iter().map(|f| match f.kind {
@@ -1050,6 +1065,24 @@ impl Browser {
                 }
             }
         }
+        if let Some(id) = self.image_job {
+            // status diperiksa sebelum mengambil gambar, supaya gambar terakhir tidak terlewat
+            let done = !matches!(sched::drain(id), Some((_, false, _)));
+            let ready = http::take_images(id);
+            if !ready.is_empty() {
+                for (n, img) in ready {
+                    if let Some(p) = self.pictures.get_mut(n) {
+                        p.img = Some(img);
+                    }
+                }
+                self.relayout();
+                changed = true;
+            }
+            if done {
+                sched::release(id);
+                self.image_job = None;
+            }
+        }
         let cols = cols.max(8);
         if cols != self.cols {
             self.cols = cols;
@@ -1062,6 +1095,11 @@ impl Browser {
     }
 
     fn cancel(&self) {
+        if let Some(id) = self.image_job {
+            sched::kill(id);
+            sched::detach(id);
+            http::take_images(id);
+        }
         if let Some(id) = self.job {
             sched::kill(id);
             sched::detach(id);
@@ -1317,12 +1355,9 @@ fn draw_browser(s: &mut Surface, w: &Window, b: &Browser) {
                 Style::Image(i, k) => {
                     if let Some(img) = b.pictures.get(i).and_then(|p| p.img.as_ref()) {
                         let top = k * BR_LH as usize;
-                        for row in top..(top + BR_LH as usize).min(img.h) {
-                            for col in 0..img.w.min((bw - 28).max(0) as usize) {
-                                let p = &img.rgb[(row * img.w + col) * 3..];
-                                s.fill_i(x + col as i32, y + (row - top) as i32, 1, 1, (p[0], p[1], p[2]));
-                            }
-                        }
+                        let rows = (BR_LH as usize).min(img.h.saturating_sub(top));
+                        let width = img.w.min((bw - 28).max(0) as usize);
+                        s.blit_rgb(x, y, width, rows, &img.rgb[top * img.w * 3..], img.w * 3);
                     }
                 }
                 Style::Rule => s.fill_i(x, y + LH / 2, n * cw, 1, BAND_BG),

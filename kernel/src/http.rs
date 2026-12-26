@@ -5,7 +5,7 @@
 use crate::html;
 use crate::net::{self, TcpRead};
 use crate::tls::Tls;
-use crate::image::{self, Picture};
+use crate::image::{self, Image};
 use alloc::boxed::Box;
 use crate::{sched, timer};
 use alloc::format;
@@ -488,26 +488,46 @@ pub struct PageResult {
     pub truncated: bool,
     pub forms: Vec<html::FormDef>,
     pub fields: Vec<html::FieldDef>,
-    pub pictures: Vec<Picture>,
+    pub images: Vec<(String, String)>, // (alamat, alt), dimuat sesudah teks tampil
 }
 
 static RESULTS: Mutex<Vec<(u32, PageResult)>> = Mutex::new(Vec::new());
 
-/// Unduh dan dekode gambar halaman. Yang gagal tetap ada, tanpa isi.
-fn load_pictures(list: Vec<(String, String)>) -> Vec<Picture> {
-    list.into_iter()
-        .map(|(src, alt)| {
-            let img = if sched::cancelled() {
-                None
-            } else {
-                get(&src, 512 * 1024)
-                    .ok()
-                    .filter(|r| r.status == 200 && !r.truncated)
-                    .and_then(|r| image::decode(&r.body, (8, 30, 33))) // latar tema Macca
-            };
-            Picture { alt, img }
-        })
-        .collect()
+/// Gambar yang sudah selesai: (tugas, nomor gambar, isi).
+static IMAGES: Mutex<Vec<(u32, usize, Image)>> = Mutex::new(Vec::new());
+
+/// Unduh dan dekode gambar satu per satu (dipanggil dari tugas latar belakang).
+pub fn load_images(sources: Vec<String>) {
+    for (n, src) in sources.iter().enumerate() {
+        if sched::cancelled() {
+            return;
+        }
+        let img = get(src, 512 * 1024)
+            .ok()
+            .filter(|r| r.status == 200 && !r.truncated)
+            .and_then(|r| image::decode(&r.body, (8, 30, 33))); // latar tema Macca
+        if let Some(img) = img {
+            if !sched::cancelled() {
+                IMAGES.lock().push((sched::current_id(), n, img));
+            }
+        }
+    }
+}
+
+/// Ambil gambar yang sudah siap milik tugas `id`.
+pub fn take_images(id: u32) -> Vec<(usize, Image)> {
+    let mut all = IMAGES.lock();
+    let mut mine = Vec::new();
+    let mut i = 0;
+    while i < all.len() {
+        if all[i].0 == id {
+            let (_, n, img) = all.remove(i);
+            mine.push((n, img));
+        } else {
+            i += 1;
+        }
+    }
+    mine
 }
 
 /// Muat `url` (GET, atau POST bila `body` ada) dan susun halamannya (dipanggil dari tugas latar belakang).
@@ -520,7 +540,7 @@ pub fn fetch_page_req(method: &str, url: &str, body: Option<&[u8]>) -> PageResul
         links: Vec::new(),
         error: None,
         truncated: false,
-        pictures: Vec::new(),
+        images: Vec::new(),
         forms: Vec::new(),
         fields: Vec::new(),
     };
@@ -550,7 +570,7 @@ pub fn fetch_page_req(method: &str, url: &str, body: Option<&[u8]>) -> PageResul
                 res.links = p.links;
                 res.forms = p.forms;
                 res.fields = p.fields;
-                res.pictures = load_pictures(p.images);
+                res.images = p.images;
             }
             Err(_) => res.text = text,
         }
