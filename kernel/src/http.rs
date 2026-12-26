@@ -479,7 +479,7 @@ pub fn browse(url: &str) {
         Ok(b) => b,
         Err(_) => return,
     };
-    let page = html::render(&text, &base, false);
+    let page = html::render(&text, &base, false, &[]);
     println!("== {} ==", if page.title.is_empty() { r.url.as_str() } else { page.title.as_str() });
     println!("{}", page.text);
     if !page.links.is_empty() {
@@ -509,6 +509,25 @@ pub struct PageResult {
 }
 
 static RESULTS: Mutex<Vec<(u32, PageResult)>> = Mutex::new(Vec::new());
+
+/// Ambil isi lembar gaya; paling banyak 4 file eksternal, masing-masing 256 KB.
+fn load_sheets(sources: Vec<html::CssSource>) -> Vec<String> {
+    let mut left = 4;
+    sources
+        .into_iter()
+        .filter_map(|s| match s {
+            html::CssSource::Inline(css) => Some(css),
+            html::CssSource::Link(url) => {
+                if left == 0 || sched::cancelled() {
+                    return None;
+                }
+                left -= 1;
+                let r = get(&url, 256 * 1024).ok().filter(|r| r.status == 200)?;
+                Some(String::from_utf8_lossy(&r.body).into_owned())
+            }
+        })
+        .collect()
+}
 
 /// Gambar yang sudah selesai: (tugas, nomor gambar, isi).
 static IMAGES: Mutex<Vec<(u32, usize, Image)>> = Mutex::new(Vec::new());
@@ -582,7 +601,8 @@ pub fn fetch_page_req(method: &str, url: &str, body: Option<&[u8]>) -> PageResul
     if ctype.contains("html") || text.trim_start().starts_with('<') {
         match parse_url(&r.url) {
             Ok(base) => {
-                let p = html::render(&text, &base, true);
+                let sheets = load_sheets(html::css_sources(&text, &base));
+                let p = html::render(&text, &base, true, &sheets);
                 res.title = p.title;
                 res.text = p.text;
                 res.links = p.links;

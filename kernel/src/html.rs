@@ -3,7 +3,7 @@
 //! dan entitas (&amp; &#8217; ...) diterjemahkan ke ASCII. Masukan harus sudah ASCII (lihat `http::to_text`).
 
 use crate::http::{join_url, Url};
-use crate::css::{Colors, Look, Sheet};
+use crate::css::{Align, Colors, Look, Sheet};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -187,6 +187,35 @@ fn newline(out: &mut String, n: usize) {
     }
 }
 
+struct Open {
+    tag: String,
+    color: usize,
+    layout: Layout,
+    bottom: u8, // baris kosong sesudah elemen ditutup
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+struct Layout {
+    align: Align,
+    left: u8,
+    right: u8,
+}
+
+fn is_block(tag: &str) -> bool {
+    matches!(
+        tag,
+        "div" | "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "ul" | "ol" | "li" | "section" | "article" | "header"
+            | "footer" | "nav" | "main" | "aside" | "blockquote" | "table" | "tr" | "form" | "center" | "pre"
+    )
+}
+
+/// Baris kosong yang tidak dirapikan: penanda \u{1c} membuat barisnya dianggap berisi.
+fn blank_lines(out: &mut String, n: u8) {
+    for _ in 0..n {
+        out.push_str("\n\u{1c}\n");
+    }
+}
+
 fn append_collapsed(out: &mut String, s: &str) {
     for c in s.chars() {
         if c.is_whitespace() {
@@ -199,10 +228,47 @@ fn append_collapsed(out: &mut String, s: &str) {
     }
 }
 
+pub enum CssSource {
+    Inline(String),
+    Link(String),
+}
+
+/// Lembar gaya halaman, sesuai urutan di dokumen (`<style>` dan `<link rel=stylesheet>`).
+pub fn css_sources(html: &str, base: &Url) -> Vec<CssSource> {
+    let lower = html.to_ascii_lowercase();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while let Some(p) = lower[i..].find('<') {
+        let start = i + p;
+        if lower[start..].starts_with("<!--") {
+            i = lower[start..].find("-->").map_or(html.len(), |e| start + e + 3);
+            continue;
+        }
+        let Some(e) = lower[start..].find('>') else { break };
+        let tag = &html[start + 1..start + e];
+        i = start + e + 1;
+        if lower[start..].starts_with("<style") {
+            let end = lower[i..].find("</style").map_or(html.len(), |p| i + p);
+            out.push(CssSource::Inline(String::from(&html[i..end])));
+            i = end;
+        } else if lower[start..].starts_with("<script") {
+            i = lower[i..].find("</script").map_or(html.len(), |p| i + p);
+        } else if lower[start..].starts_with("<link")
+            && attr(tag, "rel").is_some_and(|r| r.eq_ignore_ascii_case("stylesheet"))
+            && !attr(tag, "media").is_some_and(|m| m.contains("print"))
+        {
+            if let Some(url) = attr(tag, "href").and_then(|h| join_url(base, &decode_entities(&h))) {
+                out.push(CssSource::Link(url));
+            }
+        }
+    }
+    out
+}
+
 /// `rich` = false: tautan jadi "teks[n]" (untuk perintah `web`).
 /// `rich` = true: tautan dan judul diberi penanda kontrol untuk peramban GUI:
 ///   \u{1}<n>\u{2} teks tautan \u{3}   dan   \u{4} judul \u{5}
-pub fn render(html: &str, base: &Url, rich: bool) -> Page {
+pub fn render(html: &str, base: &Url, rich: bool, sheets: &[String]) -> Page {
     let lower = html.to_ascii_lowercase();
     let mut images: Vec<(String, String)> = Vec::new();
     let n = html.len();
@@ -220,18 +286,15 @@ pub fn render(html: &str, base: &Url, rich: bool) -> Page {
     let mut sheet = Sheet::default();
     let mut styled = false;
     if rich {
-        let mut from = 0;
-        while let Some(a) = lower[from..].find("<style") {
-            let Some(b) = lower[from + a..].find('>') else { break };
-            let start = from + a + b + 1;
-            let end = lower[start..].find("</style").map_or(n, |p| start + p);
-            sheet.add(&html[start..end]);
+        for css in sheets {
+            sheet.add(css);
             styled = true;
-            from = end;
         }
     }
     let mut look = Look { styled: false, page: Colors::default(), list: alloc::vec![Colors::default()] };
-    let mut open: Vec<(String, usize)> = Vec::new(); // (tag, nomor warna)
+    let mut open: Vec<Open> = Vec::new();
+    let mut root = Layout::default(); // bawaan dari <body>
+    let mut layout_shown = Layout::default();
     let mut shown = 0; // nomor warna yang terakhir ditulis ke `out`
 
     while i < n {
@@ -248,22 +311,42 @@ pub fn render(html: &str, base: &Url, rich: bool) -> Page {
             let closing = tag_lower.starts_with('/');
             let name: String = tag_lower.trim_start_matches('/').chars().take_while(|c| c.is_ascii_alphanumeric()).collect();
             if rich && closing {
-                if let Some(p) = open.iter().rposition(|(t, _)| *t == name) {
+                if let Some(p) = open.iter().rposition(|o| o.tag == name) {
+                    let space: u8 = open[p..].iter().map(|o| o.bottom).max().unwrap_or(0);
                     open.truncate(p);
+                    blank_lines(&mut out, space);
                 }
             } else if rich && !matches!(name.as_str(), "" | "br" | "hr" | "img" | "input" | "meta" | "link" | "script" | "style") {
                 let get = |k| attr(tag_raw, k).unwrap_or_default();
                 let style = get("style");
                 styled |= !style.is_empty();
-                let own = sheet.colors(&name, &get("class"), &get("id"), &style);
+                let (class, id) = (get("class"), get("id"));
+                let own = sheet.colors(&name, &class, &id, &style);
+                let mut boxing = sheet.boxing(&name, &class, &id, &style);
+                if name == "center" || get("align").eq_ignore_ascii_case("center") {
+                    boxing.align = boxing.align.or(Some(Align::Center));
+                }
                 if name == "html" || name == "body" {
                     look.page = look.page.over(own);
+                    root.align = boxing.align.unwrap_or(root.align);
                 } else {
                     // <p> dan <li> sering tidak ditutup
-                    if matches!(name.as_str(), "p" | "li") && open.last().is_some_and(|(t, _)| *t == name) {
+                    if matches!(name.as_str(), "p" | "li") && open.last().is_some_and(|o| o.tag == name) {
                         open.pop();
                     }
-                    let parent = open.last().map_or(0, |o| o.1);
+                    let parent = open.last().map_or(0, |o| o.color);
+                    let mut layout = open.last().map_or(root, |o| o.layout);
+                    let mut bottom = 0;
+                    if is_block(&name) {
+                        layout.align = boxing.align.unwrap_or(layout.align);
+                        // 8 piksel = satu kolom teks
+                        let cols = |side: usize| ((boxing.margin[side] + boxing.padding[side]) / 8).min(16) as u8;
+                        layout.left = layout.left.saturating_add(cols(3)).min(24);
+                        layout.right = layout.right.saturating_add(cols(1)).min(24);
+                        let lines = |side: usize| ((boxing.margin[side] + boxing.padding[side] + 11) / 22).min(3) as u8;
+                        blank_lines(&mut out, lines(0));
+                        bottom = lines(2);
+                    }
                     let mut idx = parent;
                     if own != Colors::default() && look.list.len() < 4000 {
                         let merged = look.list[parent].over(own);
@@ -273,7 +356,7 @@ pub fn render(html: &str, base: &Url, rich: bool) -> Page {
                         });
                     }
                     if open.len() < 256 {
-                        open.push((name.clone(), idx));
+                        open.push(Open { tag: name.clone(), color: idx, layout, bottom });
                     }
                 }
             }
@@ -441,7 +524,13 @@ pub fn render(html: &str, base: &Url, rich: bool) -> Page {
         } else {
             let j = html[i..].find('<').map_or(n, |p| i + p);
             let chunk = decode_entities(&html[i..j]);
-            let want = open.last().map_or(0, |o| o.1);
+            let visible = rich && !in_title && !chunk.trim().is_empty();
+            let layout = open.last().map_or(root, |o| o.layout);
+            if visible && layout != layout_shown {
+                out.push_str(&format!("\u{1a}{},{},{}\u{1b}", layout.align as u8, layout.left, layout.right));
+                layout_shown = layout;
+            }
+            let want = open.last().map_or(0, |o| o.color);
             if rich && !in_title && want != shown && !chunk.trim().is_empty() {
                 out.push_str(&format!("\u{17}{}\u{18}", want));
                 shown = want;

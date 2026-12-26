@@ -691,6 +691,10 @@ fn layout(text: &str, cols: usize, widths: &[usize], labels: &[String], pictures
     let (mut link, mut head) = (None::<usize>, None::<Style>);
     let (mut bold, mut code) = (false, false);
     let mut color = 0;
+    // blok yang sedang berjalan: perataan, jarak kiri/kanan, dan baris pertamanya
+    let full = cols;
+    let mut cols = cols;
+    let (mut align, mut left, mut first) = (0, 0usize, 0usize);
     let mut it = text.chars();
     while let Some(c) = it.next() {
         match c {
@@ -747,6 +751,24 @@ fn layout(text: &str, cols: usize, widths: &[usize], labels: &[String], pictures
                 }
             }
             '\u{14}' => word.push(('*', Style::Bullet)),
+            '\u{1a}' => {
+                put_word(&mut lines, &mut width, &mut word, space, cols, color);
+                if lines.last().is_some_and(|l| !l.is_empty()) {
+                    lines.push(Vec::new());
+                }
+                let end = lines.len().saturating_sub(1);
+                place(&mut lines[first..end], align, left, cols, pictures);
+                first = end;
+                width = 0;
+                space = false;
+                let spec: String = it.by_ref().take_while(|&c| c != '\u{1b}').collect();
+                let mut v = spec.split(',').map(|x| x.parse::<usize>().unwrap_or(0));
+                align = v.next().unwrap_or(0);
+                left = v.next().unwrap_or(0).min(full / 4);
+                let right = v.next().unwrap_or(0).min(full / 4);
+                cols = (full - left - right).max(8);
+            }
+            '\u{1c}' => {}
             '\u{17}' => {
                 if !word.is_empty() {
                     put_word(&mut lines, &mut width, &mut word, space, cols, color);
@@ -796,7 +818,30 @@ fn layout(text: &str, cols: usize, widths: &[usize], labels: &[String], pictures
         }
     }
     put_word(&mut lines, &mut width, &mut word, space, cols, color);
+    place(&mut lines[first..], align, left, cols, pictures);
     lines
+}
+
+/// Geser baris sesuai perataan (1 = tengah, 2 = kanan) dan jarak kiri, dengan spasi di depan.
+fn place(lines: &mut [Vec<Span>], align: usize, left: usize, cols: usize, pictures: &[Picture]) {
+    for line in lines.iter_mut().filter(|l| !l.is_empty()) {
+        let used: usize = line
+            .iter()
+            .map(|s| match s.style {
+                Style::Image(n, _) => pictures.get(n).and_then(|p| p.img.as_ref()).map_or(0, |i| i.w.div_ceil(8)),
+                _ => s.text.chars().count(),
+            })
+            .sum();
+        let free = cols.saturating_sub(used);
+        let pad = left + match align {
+            1 => free / 2,
+            2 => free,
+            _ => 0,
+        };
+        if pad > 0 {
+            line.insert(0, Span { text: " ".repeat(pad), style: Style::Normal, color: 0 });
+        }
+    }
 }
 
 /// Peramban web di jendela: bilah alamat, tautan yang bisa diklik, gulir, Kembali. Memuat halaman
@@ -900,7 +945,7 @@ impl Browser {
     fn show_local(&mut self, name: &str) {
         let (title, source) = bookmarks::page(name);
         let Ok(base) = http::parse_url("http://localhost/") else { return };
-        let p = html::render(&source, &base, true);
+        let p = html::render(&source, &base, true, &[]);
         self.job = None;
         self.cur = String::from(name);
         self.title = String::from(title);
