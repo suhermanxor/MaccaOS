@@ -1,7 +1,3 @@
-<img width="1611" height="976" alt="MACCAOS_ Intelligence Your Way" src="https://github.com/user-attachments/assets/27b38161-3b73-41c2-a435-5de4acab48f4" />
-
-<img width="1031" height="646" alt="939604929_30269603809289777_1278194721246353034_n" src="https://github.com/user-attachments/assets/e4b7afdb-fd2b-456d-8a24-9d98fe3c25fe" />
-
 # MaccaOS 🦀
 
 OS mainan berbasis Rust (x86_64), dibuat untuk senang-senang.
@@ -80,7 +76,8 @@ isi flashdisk akan terhapus.
 | Disk | `disk` (status), `disk scan` (diagnosis: apa yang terdeteksi dan kenapa), `sync`, `format yes` |
 | Tugas | `ps`, `kill <id>`, `sleep <detik>`, `count <n>`, `bg <sleep\|count\|ping ...>` |
 | Jaringan | `ifconfig [ip [gateway [mask]]]`, `dhcp`, `dns [ip]`, `arp`, `ping <ip\|nama> [jumlah]`, `nslookup <nama>` |
-| Web | `curl [-i] <url>`, `wget <url> [berkas]`, `web <url\|nomor tautan>` (hanya `http://`) |
+| Web | `curl [-i] [-d data] <url>`, `wget <url> [berkas]`, `web <url\|nomor tautan>` (hanya `http://`; `-d` = POST, data tanpa spasi, pakai `+`) |
+| Server | `httpd start [port] [lokal]`, `httpd stop`, `httpd status`, `httpd log` |
 
 Path boleh absolut (`/home/a.txt`) atau relatif (`../tmp`, `./a.txt`). `cp` dan `mv` ke
 folder yang sudah ada otomatis memasukkan file ke dalamnya; `mv` juga bisa memindah folder.
@@ -133,6 +130,7 @@ Aplikasi:
   Keyboard: panah, Enter (buka), Backspace (naik folder), Delete (hapus).
 - **Editor Teks**: Ctrl+S simpan, Ctrl+Q tutup (kalau belum disimpan, diminta dua kali), klik untuk memindah kursor.
   Esc tidak keluar dari desktop saat editor yang fokus.
+- **Peramban**: peramban web buatan sendiri (ikon "Web" atau menu). Bilah alamat, tombol `<` (Kembali), tautan berwarna dan bergaris bawah yang bisa diklik, judul berwarna, gulir (panah, PgUp/PgDn, Home/End, atau tombol kecil di tepi kanan). **Formulir**: kolom isian (teks, sandi disamarkan, textarea satu baris) dan tombol kirim bisa diklik; ketik untuk mengisi, `Tab` pindah kolom, `Enter` kirim (GET atau POST sesuai halaman). `Ctrl+L` ke bilah alamat, `Ctrl+R` muat ulang, `Backspace` kembali, `Ctrl+Q` tutup. Halaman dimuat di tugas latar belakang, jadi GUI tidak macet. Saat dibuka, **web server lokal** dinyalakan otomatis (hanya menerima koneksi dari komputer ini) dan halaman awalnya `http://localhost:8080/`.
 - **Monitor Tugas**: daftar tugas kernel (ID, nama, status) dan tombol **Matikan** (atau Delete) untuk menghentikan tugas terpilih.
 - **Terminal**: shell di dalam jendela (history dengan panah atas/bawah, PgUp/PgDn untuk scroll). `edit <file>` membuka jendela Editor. `clear`, `exit`, `reboot`, `poweroff` didukung; `gui`, `logo`, `mousetest`, `color` hanya di shell teks.
 - **Pengaturan**: warna aksen (6 pilihan) dan **zona waktu** (WIB/WITA/WIT, default WITA). Tersimpan di `/settings.cfg`, jadi ikut tersimpan ke disk data. Di shell: `tz wib|wita|wit`.
@@ -238,6 +236,42 @@ Anda tetap berfungsi setelah `usb on yes`).
 
 **Batasan:** hanya xHCI (bukan EHCI/OHCI murni), tanpa hub, keyboard/mouse hanya HID boot protocol (tanpa LED Caps Lock, tanpa scroll wheel, tanpa layout selain US), tanpa hot-plug, transfer 4 KiB per perintah, blok 4096 byte belum didukung,
 dan satu perangkat gagal tidak dipulihkan otomatis (restart).
+
+## Peramban dan web server buatan sendiri (tanpa TLS dan tanpa pihak ketiga)
+
+Dua ujungnya sama-sama milik sendiri: **peramban** (`apps.rs`, jendela "Web") dan **web server** (`httpd.rs`, tugas latar belakang). Karena tidak ada server
+orang lain di antaranya, tidak perlu sertifikat atau TLS; lalu lintasnya **teks biasa (tidak terenkripsi)**, jadi cocok untuk localhost dan jaringan sendiri
+dan **tidak untuk data rahasia** di jaringan yang tidak dipercaya.
+
+**Server (`httpd`)**
+- Melayani berkas dari RAM disk di folder **`/www`** (dibuat otomatis dengan situs contoh: `index.html`, `tentang.html`, `catatan.txt`). Edit lewat jendela Editor, simpan, muat ulang di peramban.
+- Metode GET, HEAD, dan **POST**; indeks folder otomatis (atau `index.html` di folder itu); `/status` = halaman dinamis (uptime, IP, tugas, RAM disk, jumlah permintaan); pengalihan `301` untuk folder tanpa `/`; halaman `400`/`404`/`405`.
+- **Buku tamu** di `/bukutamu`: halaman dinamis berisi formulir (nama + pesan). Peramban mengirimnya dengan **POST** (`application/x-www-form-urlencoded`), server menyimpannya di `/www/data/bukutamu.txt`
+  (maks 100 entri / 16 KiB, ikut tersimpan ke disk data) lalu menjawab `303` ke `GET /bukutamu` (Post/Redirect/Get, jadi muat ulang tidak mengirim dobel). Masukan dibersihkan (ASCII, panjang dibatasi)
+  dan **di-escape saat ditampilkan**, sehingga `<script>` atau `</form>` yang diketik pengunjung tampil sebagai teks, bukan sebagai HTML. POST ke alamat lain ditolak `405`.
+  Uji dari shell: `curl -d nama=Budi&pesan=halo+dunia http://localhost:8080/bukutamu` lalu `curl http://localhost:8080/bukutamu`.
+  (Disk data yang sudah punya `/www/index.html` lama tidak ditimpa: hapus berkas itu lalu `httpd stop` dan `httpd start` kalau ingin tautan buku tamu di beranda; atau buka `/bukutamu` langsung.)
+- Path dibersihkan sebelum dipakai: `%XX` didekode, lalu `..`, backslash, byte NUL, dan hex tidak sah **ditolak**, jadi tidak bisa keluar dari `/www`.
+- `httpd start` (semua alamat, port 8080) atau `httpd start 9000 lokal` (hanya komputer ini). Peramban hanya menyalakan server dalam mode **lokal**.
+
+**Loopback.** Alamat `localhost`, `127.x.x.x`, dan IP komputer sendiri dijawab di dalam kernel tanpa melewati kartu jaringan. Jadi peramban dan server berbicara
+satu sama lain **bahkan di PC tanpa kartu jaringan yang didukung** (pesan boot: "tanpa kartu e1000: hanya loopback").
+
+**Mencoba (QEMU):**
+```
+cargo run
+# di MaccaOS: klik ikon "Web" (atau menu MaccaOS > Peramban) -> halaman awal muncul
+# di Terminal: httpd status / httpd log / curl http://localhost:8080/status / ping localhost
+```
+Untuk membuka server MaccaOS dari peramban **komputer host** (mis. Chrome/Firefox di Windows Anda):
+```
+cargo run -- --web          # meneruskan port 8080 host (hanya loopback host) ke port 8080 MaccaOS
+# lalu di MaccaOS: httpd start      (mode semua alamat, supaya menerima dari luar)
+# di host: buka http://localhost:8080/
+```
+
+**Batasan:** satu koneksi dilayani sekali waktu; tanpa keep-alive; POST hanya diterima di `/bukutamu`; badan permintaan maks 4 KiB; tanpa HTTPS; peramban belum punya gambar, CSS, JavaScript, kotak centang/radio/pilihan (`<select>`) atau unggah berkas
+(hanya teks, judul, tautan, kolom teks/sandi/textarea satu baris, dan tombol kirim); berkas maksimal 160 KiB per halaman di peramban.
 
 ## Multitasking (kooperatif)
 
@@ -347,7 +381,8 @@ maccaos/
         ├── sched.rs       penjadwal tugas kooperatif (context switch, capture output per tugas)
         ├── e1000.rs       driver kartu jaringan Intel e1000
         ├── net.rs         Ethernet + ARP + IPv4 + ICMP (ping) + UDP + DHCP + DNS + TCP (klien)
-        ├── http.rs        klien HTTP/1.1 + perintah curl, wget, web
+        ├── http.rs        klien HTTP/1.1 + perintah curl, wget, web, pemuat halaman untuk peramban
+        ├── httpd.rs       web server HTTP/1.1 (melayani /www, halaman /status)
         ├── html.rs        penyaji HTML -> teks dengan tautan bernomor
         ├── power.rs       reboot (ACPI, 8042, 0xCF9, triple fault) dan poweroff (ACPI S5)
         └── shell.rs       shell dan semua perintah
@@ -374,6 +409,8 @@ harus tepat `LOGO_W * LOGO_H * 3` byte.
 | Animasi lambat | Pastikan memakai `cargo run` (profil dev sudah `opt-level = 3`) |
 | Keyboard tidak merespons | Klik jendela QEMU. Di hardware asli, USB keyboard butuh emulasi PS/2 |
 | `poweroff` / menu Matikan tidak mematikan PC asli | Memakai ACPI S5 (membaca objek `_S5_` di DSDT) lalu port emulator sebagai cadangan; tidak semua firmware didukung. Kabari tipe PC-nya |
+| Peramban: "Gagal: ..." untuk halaman awal | Cek `httpd status`. Server lokal harus berjalan; port 8080 mungkin sudah dipakai (`httpd stop`, atau `httpd start 9000 lokal` lalu ketik `http://localhost:9000/` di bilah alamat) |
+| Peramban tidak bisa dibuka dari host (`--web`) | Jalankan `httpd start` di MaccaOS (mode semua alamat), bukan hanya Peramban (mode lokal) |
 | `curl`/`web` menjawab "HTTPS belum didukung" | Situs mengalihkan ke https://. Pakai situs yang melayani http:// biasa, atau server lokal (`python -m http.server 8000` di host, lalu `http://10.0.2.2:8000/`) |
 | `curl`/`wget` "koneksi gagal" atau "timeout" | Uji dulu `ping 10.0.2.2` dan `nslookup`. Pastikan server di host mendengarkan di semua antarmuka (python http.server default-nya begitu) |
 | `ping nama` gagal "tidak bisa menemukan host" | Cek `dns` (alamat server DNS harus terjangkau) dan `ifconfig`. Coba `dhcp`, atau `dns 8.8.8.8`; uji dulu `ping 10.0.2.2` |
@@ -409,6 +446,11 @@ python tests/tcpsim.py      # klien TCP vs server independen, jaringan menjatuhk
 python tests/check3.py      # nomor urut melingkar (ISS dekat 2^32) + half-close (288 skenario)
 python tests/check2.py      # periksa paket benar-benar hilang + uji mutasi (simulasi harus gagal kalau logika dirusak)
 python tests/httptest.py    # parse URL, tautan relatif, dechunk, entitas, penyaji HTML
+python tests/browsertest.py # keamanan path server (clean_path, 200 ribu kasus acak), tata letak peramban, render rich
+python tests/servertest.py  # server: dekode formulir, escape HTML, buku tamu, pembacaan permintaan bertahap, alur POST->halaman
+python tests/formtest.py    # formulir: penyaji, widget di tata letak, Tab/Enter/kirim, alur penuh klien<->server dengan halaman ASLI httpd.rs
+python tests/mutate_forms.py # uji mutasi (21 mutan pada logika formulir); semua harus terdeteksi
+python tests/passive.py     # sisi server TCP (SYN_RCVD) aktif<->pasif, RST untuk port tertutup (160 skenario)
 python tests/lexcheck.py    # pemeriksa kurung seimbang untuk semua berkas .rs (mengenali string, karakter, komentar)
 ```
 

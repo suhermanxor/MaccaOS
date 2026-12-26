@@ -22,6 +22,8 @@ mod gfx;
 mod gui;
 mod html;
 mod http;
+mod httpd;
+mod i2c_hid;
 mod input;
 mod interrupts;
 mod memory;
@@ -108,6 +110,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     // Mouse diinisialisasi dengan polling, jadi HARUS sebelum interrupt dinyalakan
     let mouse_ok = mouse::init(info.width, info.height);
     x86_64::instructions::interrupts::enable();
+    let (touchpad_ok, touchpad_msg) = i2c_hid::start(); // touchpad I2C-HID (kalau ada)
 
     fs::seed(); // isi awal RAM disk (dipakai shell dan aplikasi GUI)
     // Cari disk data; kalau ada MaccaFS, isi RAM disk diganti dengan isi disk
@@ -132,7 +135,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
 
     // Desktop jadi tampilan default; shell teks muncul setelah keluar dari desktop.
     // Kalau mouse tidak ada, langsung ke shell teks.
-    if GUI_AUTOSTART && mouse_ok {
+    if GUI_AUTOSTART && (mouse_ok || touchpad_ok) {
         gui::launch(ram_mib);
         console::clear();
     }
@@ -150,6 +153,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     console::status(true, "PIC + timer 100 Hz aktif");
     console::status(true, "Keyboard PS/2 aktif");
     console::status(mouse_ok, "Mouse PS/2 aktif");
+    console::status(touchpad_ok, &touchpad_msg);
     console::status(usable > 0, "Deteksi memori");
     console::status(disk_ok, &disk_msg);
     console::status(net_ok, &net_msg);

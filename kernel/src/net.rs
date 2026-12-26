@@ -39,6 +39,7 @@ const SND_BUF_MAX: usize = 32768;
 #[derive(Clone, Copy, PartialEq)]
 enum TcpState {
     SynSent,
+    SynRcvd,
     Established,
     FinWait1,
     FinWait2,
@@ -75,6 +76,7 @@ struct TcpConn {
     retries: u8,
     time_wait_until: u64,
     error: Option<&'static str>,
+    accepted: bool, // false = koneksi masuk yang belum sampai ke `tcp_accept`
 }
 
 /// Hasil `tcp_read`.
@@ -86,8 +88,18 @@ pub enum TcpRead {
     Error(&'static str),
 }
 
+/// Port yang sedang didengarkan (sisi server). `local_only`: hanya terima koneksi dari komputer ini.
+struct Listener {
+    port: u16,
+    local_only: bool,
+    queue: Vec<u32>, // id koneksi yang sudah ESTABLISHED dan menunggu `tcp_accept`
+}
+
 struct Net {
-    nic: E1000,
+    nic: Option<E1000>, // None = hanya loopback (tanpa kartu jaringan yang didukung)
+    mac: [u8; 6],
+    loopq: Vec<Vec<u8>>, // frame yang ditujukan ke diri sendiri (loopback)
+    listeners: Vec<Listener>,
     ip: [u8; 4],
     mask: [u8; 4],
     gw: [u8; 4],
@@ -193,9 +205,17 @@ impl Net {
         v
     }
 
+    /// Kirim frame. Frame untuk MAC sendiri (loopback) tidak keluar: masuk antrean dan diproses `poll`.
     fn send(&mut self, frame: &[u8]) {
-        if self.nic.send(frame).is_ok() {
+        if frame.len() >= 6 && frame[..6] == self.mac {
+            self.loopq.push(frame.to_vec());
             self.tx += 1;
+            return;
+        }
+        if let Some(nic) = self.nic.as_mut() {
+            if nic.send(frame).is_ok() {
+                self.tx += 1;
+            }
         }
     }
 
@@ -221,7 +241,7 @@ impl Net {
         u[6..8].copy_from_slice(&c.to_be_bytes());
 
         let ip = self.ipv4(src_ip, dst_ip, 17, &u);
-        let f = eth(dst_mac, self.nic.mac, 0x0800, &ip);
+        let f = eth(dst_mac, self.mac, 0x0800, &ip);
         self.send(&f);
     }
 
@@ -242,7 +262,7 @@ impl Net {
         p.push(6);
         p.push(4);
         p.extend_from_slice(&op.to_be_bytes());
-        p.extend_from_slice(&self.nic.mac);
+        p.extend_from_slice(&self.mac);
         p.extend_from_slice(&self.ip);
         p.extend_from_slice(&target_mac);
         p.extend_from_slice(&target_ip);
@@ -272,7 +292,7 @@ impl Net {
                 self.learn(sip, smac);
                 if op == 1 && tip == self.ip {
                     let reply = self.arp_packet(2, smac, sip);
-                    let frame = eth(smac, self.nic.mac, 0x0806, &reply);
+                    let frame = eth(smac, self.mac, 0x0806, &reply);
                     self.send(&frame);
                 }
             }
@@ -285,6 +305,7 @@ impl Net {
                     return;
                 }
                 let payload = &f[14 + ihl..];
+                let l2src = [f[6], f[7], f[8], f[9], f[10], f[11]];
                 match f[23] {
                     1 => match payload[0] {
                         8 => {
@@ -299,7 +320,7 @@ impl Net {
                             self.learn(src, smac);
                             let me = self.ip;
                             let ip = self.ipv4(me, src, 1, &r);
-                            let frame = eth(smac, self.nic.mac, 0x0800, &ip);
+                            let frame = eth(smac, self.mac, 0x0800, &ip);
                             self.send(&frame);
                         }
                         0 => {
@@ -314,7 +335,7 @@ impl Net {
                         }
                         _ => {}
                     },
-                    6 => self.tcp_input(src, payload),
+                    6 => self.tcp_input(l2src, src, payload),
                     17 => {
                         let sport = u16::from_be_bytes([payload[0], payload[1]]);
                         let dport = u16::from_be_bytes([payload[2], payload[3]]);
@@ -342,29 +363,34 @@ impl Net {
 
 /// Inisialisasi kartu jaringan. Mengembalikan (ok, pesan) untuk ditampilkan saat boot.
 pub fn init() -> (bool, String) {
-    match E1000::init() {
-        Some(nic) => {
-            let msg = format!("Jaringan: {} MAC {}, IP 10.0.2.15 (statis; ketik: dhcp)", nic.name, fmt_mac(nic.mac));
-            *NET.lock() = Some(Net {
-                nic,
-                ip: [10, 0, 2, 15],
-                mask: [255, 255, 255, 0],
-                gw: [10, 0, 2, 2],
-                dns: [10, 0, 2, 3],
-                arp: Vec::new(),
-                replies: Vec::new(),
-                socks: Vec::new(),
-                tcp: Vec::new(),
-                tcp_next_id: 1,
-                tcp_next_port: 40000,
-                rx: 0,
-                tx: 0,
-                ip_id: 1,
-            });
-            (true, msg)
-        }
-        None => (true, String::from("Jaringan: tidak ada kartu e1000 (jaringan nonaktif)")),
-    }
+    let nic = E1000::init();
+    let (mac, msg) = match &nic {
+        Some(n) => (n.mac, format!("Jaringan: {} MAC {}, IP 10.0.2.15 (statis; ketik: dhcp)", n.name, fmt_mac(n.mac))),
+        None => (
+            [0x02, 0x4D, 0x41, 0x43, 0x43, 0x41], // MAC lokal (loopback)
+            String::from("Jaringan: tanpa kartu e1000 (hanya loopback: peramban + web server lokal tetap jalan)"),
+        ),
+    };
+    *NET.lock() = Some(Net {
+        nic,
+        mac,
+        loopq: Vec::new(),
+        listeners: Vec::new(),
+        ip: [10, 0, 2, 15],
+        mask: [255, 255, 255, 0],
+        gw: [10, 0, 2, 2],
+        dns: [10, 0, 2, 3],
+        arp: Vec::new(),
+        replies: Vec::new(),
+        socks: Vec::new(),
+        tcp: Vec::new(),
+        tcp_next_id: 1,
+        tcp_next_port: 40000,
+        rx: 0,
+        tx: 0,
+        ip_id: 1,
+    });
+    (true, msg)
 }
 
 pub fn available() -> bool {
@@ -375,10 +401,27 @@ pub fn available() -> bool {
 pub fn poll() {
     let Some(mut g) = NET.try_lock() else { return };
     let Some(n) = g.as_mut() else { return };
+    // frame dari kartu jaringan
+    let mut frames: Vec<Vec<u8>> = Vec::new();
+    if let Some(nic) = n.nic.as_mut() {
+        for _ in 0..32 {
+            match nic.recv() {
+                Some(f) => frames.push(f),
+                None => break,
+            }
+        }
+    }
+    for f in frames {
+        n.handle(&f);
+    }
+    // frame loopback (bisa memicu frame loopback lagi, mis. SYN -> SYN-ACK -> ACK)
     for _ in 0..32 {
-        match n.nic.recv() {
-            Some(f) => n.handle(&f),
-            None => break,
+        if n.loopq.is_empty() {
+            break;
+        }
+        let q = core::mem::take(&mut n.loopq);
+        for f in q {
+            n.handle(&f);
         }
     }
     n.tcp_tick();
@@ -389,10 +432,10 @@ pub fn status() -> String {
     match g.as_ref() {
         None => String::from("Tidak ada antarmuka jaringan."),
         Some(n) => format!(
-            "eth0: {}  MAC {}\n  link {}\n  IP {}  mask {}  gateway {}\n  DNS {}\n  paket diterima {}, dikirim {}",
-            n.nic.name,
-            fmt_mac(n.nic.mac),
-            if n.nic.link_up() { "naik" } else { "turun" },
+            "eth0: {}  MAC {}\n  link {}\n  IP {}  mask {}  gateway {}\n  DNS {}\n  paket diterima {}, dikirim {}\n  loopback (localhost / IP sendiri): aktif",
+            n.nic.as_ref().map_or("(tanpa kartu)", |x| x.name),
+            fmt_mac(n.mac),
+            n.nic.as_ref().map_or("hanya loopback", |x| if x.link_up() { "naik" } else { "turun" }),
             fmt_ip(n.ip),
             fmt_ip(n.mask),
             fmt_ip(n.gw),
@@ -472,13 +515,16 @@ fn take_udp(port: u16) -> Option<([u8; 4], u16, Vec<u8>)> {
 
 /// Cari MAC dari `ip` lewat tabel ARP; kalau belum ada, kirim permintaan ARP (3 kali).
 fn resolve(ip: [u8; 4]) -> Option<[u8; 6]> {
+    if let Some(m) = with_net(|n| if ip == n.ip || ip[0] == 127 { Some(n.mac) } else { None }).flatten() {
+        return Some(m); // komputer ini sendiri: loopback
+    }
     for _ in 0..3 {
         if let Some(Some(m)) = with_net(|n| n.arp.iter().find(|e| e.0 == ip).map(|e| e.1)) {
             return Some(m);
         }
         with_net(|n| {
             let p = n.arp_packet(1, [0; 6], ip);
-            let f = eth(BROADCAST, n.nic.mac, 0x0806, &p);
+            let f = eth(BROADCAST, n.mac, 0x0806, &p);
             n.send(&f);
         })?;
         wait_for(500, || matches!(with_net(|n| n.arp.iter().any(|e| e.0 == ip)), Some(true)));
@@ -564,7 +610,7 @@ fn dhcp_parse(d: &[u8], xid: u32) -> Option<DhcpInfo> {
 /// Ambil konfigurasi jaringan dari server DHCP (DISCOVER -> OFFER -> REQUEST -> ACK).
 /// Boleh berjalan di tugas latar belakang. Mengembalikan pesan hasil.
 pub fn dhcp() -> String {
-    let Some(mac) = with_net(|n| n.nic.mac) else {
+    let Some(mac) = with_net(|n| n.mac) else {
         return String::from("Tidak ada antarmuka jaringan.");
     };
     calibrate_tsc();
@@ -743,6 +789,9 @@ pub fn resolve_host(name: &str) -> Option<[u8; 4]> {
     if let Some(ip) = parse_ip(name) {
         return Some(ip);
     }
+    if name.eq_ignore_ascii_case("localhost") {
+        return Some([127, 0, 0, 1]);
+    }
     let dns = with_net(|n| n.dns)?;
     if dns == [0; 4] {
         return None;
@@ -758,10 +807,10 @@ pub fn resolve_host(name: &str) -> Option<[u8; 4]> {
 /// Perintah `ping`: kirim `count` echo request ke `dst` dan tampilkan hasilnya.
 /// Boleh berjalan di tugas latar belakang (memakai `sleep_ms` yang kooperatif).
 pub fn ping(dst: [u8; 4], count: u32) {
-    if NET.lock().is_none() {
+    let Some(dst) = with_net(|n| if dst[0] == 127 { n.ip } else { dst }) else {
         println!("Tidak ada antarmuka jaringan.");
         return;
-    }
+    };
     calibrate_tsc();
     let per_us = TSC_PER_US.load(Ordering::Relaxed).max(1);
     let hop = with_net(|n| n.next_hop(dst)).unwrap_or(dst);
@@ -793,7 +842,7 @@ pub fn ping(dst: [u8; 4], count: u32) {
         with_net(|n| {
             let me = n.ip;
             let ip = n.ipv4(me, dst, 1, &payload);
-            let f = eth(mac, n.nic.mac, 0x0800, &ip);
+            let f = eth(mac, n.mac, 0x0800, &ip);
             n.send(&f);
         });
         sent += 1;
@@ -921,7 +970,7 @@ impl Net {
         s[16..18].copy_from_slice(&c.to_be_bytes());
 
         let ip = self.ipv4(me, rip, 6, &s);
-        let f = eth(rmac, self.nic.mac, 0x0800, &ip);
+        let f = eth(rmac, self.mac, 0x0800, &ip);
         self.send(&f);
     }
 
@@ -957,10 +1006,78 @@ impl Net {
             retries: 0,
             time_wait_until: 0,
             error: None,
+            accepted: true,
         });
         let i = self.tcp.len() - 1;
         self.tcp_xmit(i, iss, SYN, &[], true);
         id
+    }
+
+    /// Terima SYN pada port yang didengarkan: buat koneksi SYN_RCVD dan balas SYN-ACK.
+    fn tcp_passive_open(&mut self, rmac: [u8; 6], rip: [u8; 4], rport: u16, lport: u16, peer_isn: u32, peer_mss: Option<usize>) {
+        let iss = (tsc() as u32).wrapping_mul(2_654_435_761) ^ (timer::ticks() as u32).rotate_left(13);
+        let now = timer::ticks();
+        let id = self.tcp_next_id;
+        self.tcp_next_id += 1;
+        self.tcp.push(TcpConn {
+            id,
+            lport,
+            rip,
+            rport,
+            rmac,
+            state: TcpState::SynRcvd,
+            iss,
+            snd_una: iss,
+            snd_nxt: iss.wrapping_add(1),
+            snd_wnd: 0,
+            rcv_nxt: peer_isn.wrapping_add(1),
+            send_buf: Vec::new(),
+            recv_buf: Vec::new(),
+            mss: peer_mss.map_or(MSS, |m| MSS.min(m.max(256))),
+            cwnd: 2 * MSS,
+            fin_wanted: false,
+            fin_sent: false,
+            fin_acked: false,
+            fin_rcvd: false,
+            rto: 100,
+            deadline: now + 100,
+            retries: 0,
+            time_wait_until: 0,
+            error: None,
+            accepted: false,
+        });
+        let i = self.tcp.len() - 1;
+        self.tcp_xmit(i, iss, SYN | ACK, &[], true);
+    }
+
+    /// Balas segmen untuk koneksi yang tidak ada dengan RST (menolak koneksi ke port tertutup).
+    fn tcp_rst(&mut self, rmac: [u8; 6], rip: [u8; 4], sport: u16, dport: u16, seq: u32, ack: u32, flags: u8, dlen: usize) {
+        let (rseq, rack, rflags) = if flags & ACK != 0 {
+            (ack, 0u32, RST)
+        } else {
+            let extra = dlen as u32 + if flags & (SYN | FIN) != 0 { 1 } else { 0 };
+            (0u32, seq.wrapping_add(extra), RST | ACK)
+        };
+        let mut s = Vec::with_capacity(20);
+        s.extend_from_slice(&dport.to_be_bytes()); // port kita = tujuan segmen yang masuk
+        s.extend_from_slice(&sport.to_be_bytes());
+        s.extend_from_slice(&rseq.to_be_bytes());
+        s.extend_from_slice(&rack.to_be_bytes());
+        s.push(5 << 4);
+        s.push(rflags);
+        s.extend_from_slice(&[0, 0, 0, 0, 0, 0]); // window, checksum, urgent
+        let me = self.ip;
+        let mut pseudo = Vec::with_capacity(32);
+        pseudo.extend_from_slice(&me);
+        pseudo.extend_from_slice(&rip);
+        pseudo.extend_from_slice(&[0, 6]);
+        pseudo.extend_from_slice(&20u16.to_be_bytes());
+        pseudo.extend_from_slice(&s);
+        let c = checksum(&pseudo);
+        s[16..18].copy_from_slice(&c.to_be_bytes());
+        let ip = self.ipv4(me, rip, 6, &s);
+        let f = eth(rmac, self.mac, 0x0800, &ip);
+        self.send(&f);
     }
 
     /// Kirim data baru yang muat di jendela, lalu FIN kalau aplikasi sudah minta menutup.
@@ -1010,7 +1127,7 @@ impl Net {
     }
 
     /// Proses satu segmen TCP yang masuk dari `src`.
-    fn tcp_input(&mut self, src: [u8; 4], seg: &[u8]) {
+    fn tcp_input(&mut self, smac: [u8; 6], src: [u8; 4], seg: &[u8]) {
         if seg.len() < 20 {
             return;
         }
@@ -1025,7 +1142,45 @@ impl Net {
             return;
         }
         let data = &seg[doff..];
-        let Some(i) = self.tcp_find(dport, src, sport) else { return };
+        let Some(i) = self.tcp_find(dport, src, sport) else {
+            // Tidak ada koneksi: SYN ke port yang didengarkan = koneksi baru; selain itu dijawab RST.
+            if flags & SYN != 0 && flags & (ACK | RST) == 0 {
+                let ok = match self.listeners.iter().find(|l| l.port == dport) {
+                    Some(l) => (!l.local_only || src == self.ip) && l.queue.len() < 4 && self.tcp.len() < 32,
+                    None => {
+                        self.tcp_rst(smac, src, sport, dport, seq, ack, flags, data.len());
+                        return;
+                    }
+                };
+                if ok {
+                    let mut peer_mss = None;
+                    let mut o = 20;
+                    while o + 1 < doff {
+                        let kind = seg[o];
+                        if kind == 0 {
+                            break;
+                        }
+                        if kind == 1 {
+                            o += 1;
+                            continue;
+                        }
+                        let l = seg[o + 1] as usize;
+                        if l < 2 || o + l > doff {
+                            break;
+                        }
+                        if kind == 2 && l == 4 {
+                            peer_mss = Some(u16::from_be_bytes([seg[o + 2], seg[o + 3]]) as usize);
+                        }
+                        o += l;
+                    }
+                    self.learn(src, smac);
+                    self.tcp_passive_open(smac, src, sport, dport, seq, peer_mss);
+                }
+            } else if flags & RST == 0 {
+                self.tcp_rst(smac, src, sport, dport, seq, ack, flags, data.len());
+            }
+            return;
+        };
         let now = timer::ticks();
 
         if flags & RST != 0 {
@@ -1074,7 +1229,36 @@ impl Net {
                 }
                 return;
             }
-            TcpState::Closed => return,
+            TcpState::SynRcvd => {
+                if flags & SYN != 0 && flags & ACK == 0 {
+                    let iss = self.tcp[i].iss;
+                    self.tcp_xmit(i, iss, SYN | ACK, &[], true); // SYN dikirim ulang: ulangi SYN-ACK
+                    return;
+                }
+                let c = &mut self.tcp[i];
+                if flags & ACK != 0 && ack == c.iss.wrapping_add(1) {
+                    c.snd_una = ack;
+                    c.snd_wnd = win;
+                    c.cwnd = 2 * c.mss;
+                    c.state = TcpState::Established;
+                    c.deadline = 0;
+                    c.retries = 0;
+                    c.rto = 100;
+                    c.accepted = true;
+                    let (lport, id) = (c.lport, c.id);
+                    if let Some(l) = self.listeners.iter_mut().find(|l| l.port == lport) {
+                        l.queue.push(id);
+                    }
+                    // lanjut: data/FIN yang ikut di segmen ACK ini diproses di bawah
+                } else {
+                    return;
+                }
+            }
+            TcpState::Closed => {
+                // Koneksi sudah tertutup: segmen susulan dijawab RST supaya lawan cepat berhenti mengulang
+                self.tcp_rst(smac, src, sport, dport, seq, ack, flags, data.len());
+                return;
+            }
             TcpState::TimeWait => {
                 if flags & FIN != 0 {
                     self.tcp_ack_now(i); // FIN lawan terkirim ulang: ACK lagi
@@ -1145,6 +1329,7 @@ impl Net {
     /// Pewaktu: retransmisi (RTO berlipat ganda, maks 6 kali) dan penutupan TIME_WAIT.
     fn tcp_tick(&mut self) {
         let now = timer::ticks();
+        self.tcp.retain(|c| !(c.state == TcpState::Closed && !c.accepted)); // koneksi masuk yang gagal sebelum diterima
         for i in 0..self.tcp.len() {
             let (state, deadline, tw) = {
                 let c = &self.tcp[i];
@@ -1159,7 +1344,7 @@ impl Net {
             }
             let c = &mut self.tcp[i];
             c.retries += 1;
-            if c.retries > 6 {
+            if c.retries > 10 {
                 c.state = TcpState::Closed;
                 c.error = Some("timeout: tidak ada balasan dari lawan");
                 c.deadline = 0;
@@ -1171,6 +1356,10 @@ impl Net {
             let (iss, una, nxt, mss, fin_sent, fin_acked) = (c.iss, c.snd_una, c.snd_nxt, c.mss, c.fin_sent, c.fin_acked);
             if state == TcpState::SynSent {
                 self.tcp_xmit(i, iss, SYN, &[], true);
+                continue;
+            }
+            if state == TcpState::SynRcvd {
+                self.tcp_xmit(i, iss, SYN | ACK, &[], true);
                 continue;
             }
             let inflight = nxt.wrapping_sub(una) as usize;
@@ -1188,6 +1377,7 @@ impl Net {
 
 /// Buka koneksi TCP ke `ip:port` (handshake tiga arah). Mengembalikan id koneksi.
 pub fn tcp_connect(ip: [u8; 4], port: u16, timeout_ms: u64) -> Result<u32, &'static str> {
+    let ip = with_net(|n| if ip[0] == 127 { n.ip } else { ip }).ok_or("tidak ada antarmuka jaringan")?;
     let hop = with_net(|n| n.next_hop(ip)).ok_or("tidak ada antarmuka jaringan")?;
     let mac = resolve(hop).ok_or("tidak ada balasan ARP (cek konfigurasi: ifconfig)")?;
     let id = with_net(|n| n.tcp_open(ip, port, mac)).ok_or("tidak ada antarmuka jaringan")?;
@@ -1280,11 +1470,62 @@ pub fn tcp_close(id: u32) {
             n.tcp_output(i);
         }
     });
-    wait_for(2000, || {
-        matches!(
-            with_net(|n| n.tcp_idx(id).map(|i| n.tcp[i].state)).flatten(),
-            None | Some(TcpState::Closed) | Some(TcpState::TimeWait)
-        )
+    // Tunggu sampai semua data terkirim dan FIN di-ACK (atau koneksi sudah tertutup), maks 8 detik
+    wait_for(8000, || {
+        match with_net(|n| n.tcp_idx(id).map(|i| (n.tcp[i].state, n.tcp[i].fin_acked))).flatten() {
+            None => true,
+            Some((st, acked)) => matches!(st, TcpState::Closed | TcpState::TimeWait) || acked,
+        }
     });
     with_net(|n| n.tcp.retain(|c| c.id != id));
+}
+
+// ---------- API sisi server ----------
+
+/// Mulai mendengarkan `port`. `local_only`: hanya terima koneksi dari komputer ini. False kalau port sudah dipakai.
+pub fn tcp_listen(port: u16, local_only: bool) -> bool {
+    with_net(|n| {
+        if n.listeners.iter().any(|l| l.port == port) {
+            false
+        } else {
+            n.listeners.push(Listener { port, local_only, queue: Vec::new() });
+            true
+        }
+    })
+    .unwrap_or(false)
+}
+
+pub fn tcp_unlisten(port: u16) {
+    with_net(|n| n.listeners.retain(|l| l.port != port));
+}
+
+/// Tunggu koneksi masuk di `port`; mengembalikan id koneksi yang sudah ESTABLISHED.
+pub fn tcp_accept(port: u16, timeout_ms: u64) -> Option<u32> {
+    let mut got = None;
+    wait_for(timeout_ms, || {
+        got = with_net(|n| {
+            n.listeners
+                .iter_mut()
+                .find(|l| l.port == port)
+                .and_then(|l| if l.queue.is_empty() { None } else { Some(l.queue.remove(0)) })
+        })
+        .flatten();
+        got.is_some()
+    });
+    got
+}
+
+/// Alamat IP lawan dari koneksi `id`.
+pub fn tcp_peer(id: u32) -> Option<[u8; 4]> {
+    with_net(|n| n.tcp_idx(id).map(|i| n.tcp[i].rip)).flatten()
+}
+
+/// Jumlah koneksi TCP yang ada (untuk halaman status).
+pub fn tcp_count() -> usize {
+    with_net(|n| n.tcp.len()).unwrap_or(0)
+}
+
+/// Alamat IP komputer ini.
+pub fn my_ip() -> [u8; 4] {
+    with_net(|n| n.ip).unwrap_or([127, 0, 0, 1])
 }

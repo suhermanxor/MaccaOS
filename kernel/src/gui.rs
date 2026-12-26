@@ -3,13 +3,13 @@
 //! Digambar ke back buffer; hanya bagian yang berubah (dirty rectangle) disalin ke layar.
 
 use crate::allocator::ALLOCATOR;
-use crate::apps::{self, EditorApp, Files, TasksApp, Terminal};
+use crate::apps::{self, Browser, EditorApp, Files, TasksApp, Terminal};
 use crate::console::{self, Rgb, MINT, WHITE};
 use crate::cursor::Cursor;
 use crate::fs::FS;
 use crate::gfx::{char_w, Surface};
 use crate::splash::{LOGO, LOGO_H, LOGO_W};
-use crate::{input, mouse, net, persist, power, rtc, sched, settings, timer};
+use crate::{i2c_hid, input, mouse, net, persist, power, rtc, sched, settings, timer};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
@@ -136,6 +136,7 @@ pub enum App {
     Editor(EditorApp),
     Terminal(Terminal),
     Tasks(TasksApp),
+    Browser(Browser),
     Settings,
 }
 
@@ -180,6 +181,7 @@ impl Window {
             App::Editor(e) => format!("{}{}", e.path, if e.buf.dirty { " *" } else { "" }),
             App::Terminal(t) => format!("Terminal  {}", t.cwd),
             App::Tasks(_) => String::from("Monitor Tugas"),
+            App::Browser(b) => b.title_text(),
             App::Settings => String::from("Pengaturan"),
         }
     }
@@ -241,6 +243,7 @@ fn min_size(app: &App) -> (i32, i32) {
         App::Editor(_) => (320, 200),
         App::Terminal(_) => (320, 160),
         App::Tasks(_) => (380, 200),
+        App::Browser(_) => (420, 260),
         App::Settings => (360, 262),
     }
 }
@@ -258,6 +261,7 @@ enum Item {
     Files,
     Editor,
     Terminal,
+    Browser,
     Tasks,
     Info,
     Settings,
@@ -266,10 +270,11 @@ enum Item {
     Poweroff,
 }
 
-const MENU: [Option<(&str, Item)>; 10] = [
+const MENU: [Option<(&str, Item)>; 11] = [
     Some(("Berkas", Item::Files)),
     Some(("Editor Teks", Item::Editor)),
     Some(("Terminal", Item::Terminal)),
+    Some(("Peramban", Item::Browser)),
     Some(("Monitor Tugas", Item::Tasks)),
     Some(("Info Sistem", Item::Info)),
     Some(("Pengaturan", Item::Settings)),
@@ -303,10 +308,11 @@ fn menu_rows(ui: &Ui) -> Vec<(Rect, Option<(&'static str, Item)>)> {
     out
 }
 
-const ICONS: [(&str, Item); 6] = [
+const ICONS: [(&str, Item); 7] = [
     ("Berkas", Item::Files),
     ("Editor", Item::Editor),
     ("Terminal", Item::Terminal),
+    ("Web", Item::Browser),
     ("Tugas", Item::Tasks),
     ("Info", Item::Info),
     ("Pengaturan", Item::Settings),
@@ -361,6 +367,12 @@ fn draw_icon(s: &mut Surface, i: usize, selected: bool) {
             s.fill_i(cx + 2, cy + 6, 44, 36, scale(acc, 150));
             s.fill_i(cx + 4, cy + 8, 40, 32, (10, 16, 18));
             s.text_i(cx + 9, cy + 16, ">_", acc, (10, 16, 18));
+        }
+        Item::Browser => {
+            s.fill_i(cx + 2, cy + 6, 44, 36, scale(acc, 150));
+            s.fill_i(cx + 4, cy + 12, 40, 28, (10, 16, 18));
+            s.fill_i(cx + 4, cy + 8, 40, 4, scale(acc, 90));
+            s.text_i(cx + 8, cy + 18, "www", acc, (10, 16, 18));
         }
         Item::Tasks => {
             s.fill_i(cx + 2, cy + 6, 44, 36, scale(acc, 150));
@@ -647,6 +659,15 @@ fn open_kind(ui: &mut Ui, item: Item, d: &mut Option<Rect>) {
     match item {
         Item::Files => spawn(ui, 480, 360, App::Files(Files::new("/")), d),
         Item::Editor => open_editor(ui, "/home/catatan.txt", d),
+        Item::Browser => {
+            // Server lokal (hanya komputer ini) dinyalakan supaya halaman awal langsung bisa dibuka
+            if let Err(e) = crate::httpd::ensure_started_local() {
+                set_notice(ui, format!("Web server lokal gagal: {}", e), d);
+            }
+            let mut b = Browser::new("http://localhost:8080/");
+            b.go("http://localhost:8080/", false);
+            spawn(ui, 660, 460, App::Browser(b), d)
+        }
         Item::Tasks => match ui.windows.iter().position(|w| matches!(w.app, App::Tasks(_))) {
             Some(i) => show(ui, i, d),
             None => spawn(ui, 420, 260, App::Tasks(TasksApp::new()), d),
@@ -758,7 +779,7 @@ fn handle_key(ui: &mut Ui, k: char, d: &mut Option<Rect>) -> Option<Exit> {
             return None;
         }
         // Di editor, Esc tidak keluar dari GUI (Ctrl+Q menutup editor)
-        let in_editor = ui.focus_index().map_or(false, |i| matches!(ui.windows[i].app, App::Editor(_)));
+        let in_editor = ui.focus_index().map_or(false, |i| matches!(ui.windows[i].app, App::Editor(_) | App::Browser(_)));
         if !in_editor {
             return try_exit(ui, Exit::Shell, d);
         }
@@ -974,6 +995,7 @@ fn run_inner(front_buf: &mut [u8], info: FrameBufferInfo, ram_mib: u64) -> Resul
         }
 
         // mouse
+        i2c_hid::poll();
         m = mouse::snapshot();
         if m.seq != last_seq {
             last_seq = m.seq;

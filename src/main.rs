@@ -1,6 +1,6 @@
 //! Runner: membuat image MaccaOS (lewat build.rs) lalu menjalankannya di QEMU.
 //!
-//! Pemakaian: cargo run -- [--uefi] [--debug] [--export] [--no-run] [--no-disk] [--reset-disk] [--part] [--ahci] [--usb] [--usbhid] [--no-net]
+//! Pemakaian: cargo run -- [--uefi] [--debug] [--export] [--no-run] [--no-disk] [--reset-disk] [--part] [--ahci] [--usb] [--usbhid] [--no-net] [--web]
 
 use std::path::{Path, PathBuf};
 use std::process::{exit, Command};
@@ -130,7 +130,13 @@ fn main() {
     cmd.args(["-m", "256M", "-vga", "std"]);
     if !has("--no-net") {
         // Kartu jaringan e1000 dengan jaringan "user" bawaan QEMU (IP tamu 10.0.2.15, gateway 10.0.2.2)
-        cmd.args(["-nic", "user,model=e1000"]);
+        let nic = if has("--web") {
+            // Server MaccaOS di port 8080 bisa dibuka dari peramban host di http://localhost:8080/ (hanya loopback host)
+            "user,model=e1000,hostfwd=tcp:127.0.0.1:8080-:8080"
+        } else {
+            "user,model=e1000"
+        };
+        cmd.args(["-nic", nic]);
     }
     if !has("--no-disk") {
         ensure_disk(has("--reset-disk"), has("--part"));

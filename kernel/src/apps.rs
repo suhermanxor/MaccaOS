@@ -4,6 +4,8 @@
 use crate::console::{self, Rgb, MINT, WHITE};
 use crate::editor::{Buffer, Edit};
 use crate::fs::{join, resolve, Entry, RamFs, FS};
+use crate::html::{self, FieldKind};
+use crate::http;
 use crate::gfx::{char_w, Surface};
 use crate::gui::{accent, clip_get, clip_set, scale, trunc, Act, App, Exit, Ui, Window, BODY_BG, TITLE_H};
 use crate::input;
@@ -11,6 +13,7 @@ use crate::rtc;
 use crate::sched;
 use alloc::format;
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 
 const GRAY: Rgb = (130, 140, 140);
@@ -606,6 +609,615 @@ fn click_settings(x: i32, y: i32) -> Act {
     Act::None
 }
 
+// ============================ Peramban ============================
+
+const BR_TOP: i32 = 40; // awal area isi (di bawah bilah alamat)
+const LINK_COLOR: Rgb = (120, 170, 240);
+
+#[derive(Clone, Copy, PartialEq)]
+enum Style {
+    Normal,
+    Heading,
+    Link(usize),
+    Input(usize),  // kolom formulir (indeks ke Browser.fields)
+    Button(usize), // tombol kirim
+}
+
+#[derive(Clone)]
+struct Span {
+    text: String,
+    style: Style,
+}
+
+fn push_char(line: &mut Vec<Span>, c: char, st: Style) {
+    match line.last_mut() {
+        Some(s) if s.style == st => s.text.push(c),
+        _ => line.push(Span { text: String::from(c), style: st }),
+    }
+}
+
+fn put_word(lines: &mut Vec<Vec<Span>>, width: &mut usize, word: &mut Vec<(char, Style)>, space: bool, cols: usize) {
+    if word.is_empty() {
+        return;
+    }
+    let wlen = word.len();
+    if *width > 0 && *width + usize::from(space) + wlen > cols {
+        lines.push(Vec::new());
+        *width = 0;
+    } else if *width > 0 && space {
+        // spasi di antara dua kata bergaya sama (satu tautan / satu judul) ikut bergaya itu:
+        // garis bawah tautan tidak putus dan celah di antara kata ikut bisa diklik
+        let prev = lines.last().and_then(|l| l.last()).map(|sp| sp.style).unwrap_or(Style::Normal);
+        let st = if word.first().map(|w| w.1) == Some(prev) { prev } else { Style::Normal };
+        push_char(lines.last_mut().unwrap(), ' ', st);
+        *width += 1;
+    }
+    for (c, st) in word.drain(..) {
+        if *width >= cols {
+            lines.push(Vec::new()); // kata lebih panjang dari baris: potong
+            *width = 0;
+        }
+        push_char(lines.last_mut().unwrap(), c, st);
+        *width += 1;
+    }
+}
+
+/// Bungkus teks bermarkah (\u{1}n\u{2}..\u{3} tautan, \u{4}..\u{5} judul, \u{6}n\u{7} kolom/tombol formulir)
+/// ke baris selebar `cols`. `widths[n]` = lebar widget n (0 = tidak digambar), `labels[n]` = teks tombol (kosong = kolom isian).
+fn layout(text: &str, cols: usize, widths: &[usize], labels: &[String]) -> Vec<Vec<Span>> {
+    let cols = cols.max(8);
+    let mut lines: Vec<Vec<Span>> = vec![Vec::new()];
+    let (mut width, mut space) = (0usize, false);
+    let mut word: Vec<(char, Style)> = Vec::new();
+    let (mut link, mut head) = (None::<usize>, false);
+    let mut it = text.chars();
+    while let Some(c) = it.next() {
+        match c {
+            '\u{1}' => {
+                let mut n = 0usize;
+                for d in it.by_ref() {
+                    if d == '\u{2}' {
+                        break;
+                    }
+                    if let Some(v) = d.to_digit(10) {
+                        n = n * 10 + v as usize;
+                    }
+                }
+                link = Some(n);
+            }
+            '\u{6}' => {
+                let mut k = 0usize;
+                for d in it.by_ref() {
+                    if d == '\u{7}' {
+                        break;
+                    }
+                    if let Some(v) = d.to_digit(10) {
+                        k = k * 10 + v as usize;
+                    }
+                }
+                let had = !word.is_empty();
+                put_word(&mut lines, &mut width, &mut word, space, cols);
+                if had {
+                    space = false; // kata sebelumnya sudah ditempatkan; widget menempel kecuali ada spasi di sumber
+                }
+                let w = widths.get(k).copied().unwrap_or(0).min(cols);
+                if w > 0 {
+                    let label = labels.get(k).map(|l| l.as_str()).unwrap_or("");
+                    let (txt, st) = if label.is_empty() { (" ".repeat(w), Style::Input(k)) } else { (format!(" {} ", label), Style::Button(k)) };
+                    for c in txt.chars().take(w) {
+                        word.push((c, st));
+                    }
+                    put_word(&mut lines, &mut width, &mut word, space, cols);
+                    space = false;
+                }
+            }
+            '\u{3}' => link = None,
+            '\u{4}' => head = true,
+            '\u{5}' => head = false,
+            '\n' => {
+                put_word(&mut lines, &mut width, &mut word, space, cols);
+                lines.push(Vec::new());
+                width = 0;
+                space = false;
+            }
+            ' ' | '\t' => {
+                put_word(&mut lines, &mut width, &mut word, space, cols);
+                space = true;
+            }
+            c => {
+                let st = match link {
+                    Some(n) => Style::Link(n),
+                    None if head => Style::Heading,
+                    None => Style::Normal,
+                };
+                word.push((c, st));
+            }
+        }
+    }
+    put_word(&mut lines, &mut width, &mut word, space, cols);
+    lines
+}
+
+/// Peramban web di jendela: bilah alamat, tautan yang bisa diklik, gulir, Kembali. Memuat halaman
+/// di tugas latar belakang (GUI tetap responsif). Hanya http:// (tanpa TLS).
+pub struct Browser {
+    url: String,       // isi bilah alamat
+    focus_url: bool,
+    cur: String,       // alamat halaman yang sedang tampil
+    title: String,
+    history: Vec<String>,
+    text: String,      // teks halaman (bermarkah)
+    links: Vec<String>,
+    lines: Vec<Vec<Span>>,
+    cols: usize,
+    scroll: usize,
+    job: Option<u32>,
+    status: String,
+    forms: Vec<html::FormDef>,
+    fields: Vec<html::FieldDef>,
+    focus_field: Option<usize>,
+    widths: Vec<usize>,
+    labels: Vec<String>,
+}
+
+impl Browser {
+    pub fn new(home: &str) -> Self {
+        Browser {
+            url: String::from(home),
+            focus_url: false,
+            cur: String::new(),
+            title: String::new(),
+            history: Vec::new(),
+            text: String::new(),
+            links: Vec::new(),
+            lines: Vec::new(),
+            cols: 60,
+            scroll: 0,
+            job: None,
+            status: String::from("Siap"),
+            forms: Vec::new(),
+            fields: Vec::new(),
+            focus_field: None,
+            widths: Vec::new(),
+            labels: Vec::new(),
+        }
+    }
+
+    pub fn title_text(&self) -> String {
+        let t = if self.title.is_empty() { self.cur.as_str() } else { self.title.as_str() };
+        format!("Peramban  {}", t)
+    }
+
+    fn norm(s: &str) -> String {
+        let t = s.trim();
+        if t.starts_with("http://") || t.starts_with("https://") {
+            String::from(t)
+        } else {
+            format!("http://{}", t)
+        }
+    }
+
+    /// Buka `target` dengan GET. `push` = simpan halaman sekarang ke riwayat (untuk tombol Kembali).
+    pub fn go(&mut self, target: &str, push: bool) {
+        self.go_req("GET", target, None, push);
+    }
+
+    /// Permintaan umum (GET atau POST dengan badan) yang dijalankan di tugas latar belakang.
+    fn go_req(&mut self, method: &str, target: &str, body: Option<Vec<u8>>, push: bool) {
+        let full = Self::norm(target);
+        if let Some(id) = self.job.take() {
+            sched::kill(id);
+            sched::detach(id);
+        }
+        if push && !self.cur.is_empty() && self.history.last() != Some(&self.cur) {
+            self.history.push(self.cur.clone());
+        }
+        self.url = full.clone();
+        self.status = format!("{} {} ...", if method == "GET" { "Memuat" } else { "Mengirim ke" }, full);
+        let m = String::from(method);
+        let id = sched::spawn_owned("peramban", move || {
+            let r = http::fetch_page_req(&m, &full, body.as_deref());
+            http::store_result(r);
+        });
+        self.job = Some(id);
+    }
+
+    fn relayout(&mut self) {
+        self.lines = layout(&self.text, self.cols, &self.widths, &self.labels);
+    }
+
+    /// Kirim formulir milik kolom `fi`. `clicked` = tombol `fi` yang ditekan; kalau tidak (Enter di kolom isian),
+    /// tombol kirim pertama formulir itu yang dianggap ditekan.
+    fn submit(&mut self, fi: usize, clicked: bool) {
+        let Some(form) = self.fields.get(fi).map(|f| f.form) else { return };
+        let button = if clicked { Some(fi) } else { self.fields.iter().position(|f| f.form == form && f.kind == FieldKind::Submit) };
+        let mut body = String::new();
+        for (j, f) in self.fields.iter().enumerate() {
+            if f.form != form || f.name.is_empty() || (f.kind == FieldKind::Submit && Some(j) != button) {
+                continue;
+            }
+            if !body.is_empty() {
+                body.push('&');
+            }
+            urlencode(&f.name, &mut body);
+            body.push('=');
+            urlencode(&f.value, &mut body);
+        }
+        let Some(fd) = self.forms.get(form) else { return };
+        let (action, post) = (fd.action.clone(), fd.post);
+        self.focus_field = None;
+        if action.is_empty() {
+            self.status = String::from("Formulir ini tidak punya alamat tujuan");
+        } else if post {
+            self.go_req("POST", &action, Some(body.into_bytes()), true);
+        } else {
+            // GET: data formulir menggantikan query lama pada alamat tujuan
+            let base = action.split('#').next().unwrap_or("").split('?').next().unwrap_or("");
+            let url = if body.is_empty() { String::from(base) } else { format!("{}?{}", base, body) };
+            self.go(&url, true);
+        }
+    }
+
+    /// Pindahkan fokus ke kolom/tombol berikutnya dalam formulir yang sama (Tab, melingkar).
+    fn focus_next(&mut self, fi: usize) {
+        let n = self.fields.len();
+        let Some(form) = self.fields.get(fi).map(|f| f.form) else { return };
+        for step in 1..n {
+            let j = (fi + step) % n;
+            if self.fields[j].form == form && self.fields[j].kind != FieldKind::Hidden {
+                self.focus_field = Some(j);
+                return;
+            }
+        }
+    }
+
+    fn field_key(&mut self, fi: usize, k: char) -> Act {
+        let Some(kind) = self.fields.get(fi).map(|f| f.kind) else {
+            self.focus_field = None;
+            return Act::Redraw;
+        };
+        let editable = kind == FieldKind::Text || kind == FieldKind::Password;
+        match k {
+            '\n' => self.submit(fi, kind == FieldKind::Submit),
+            '\t' => self.focus_next(fi),
+            '\u{8}' if editable => {
+                self.fields[fi].value.pop();
+            }
+            '\u{16}' if editable => {
+                let t = clip_get();
+                for c in t.lines().next().unwrap_or("").chars() {
+                    if c.is_ascii() && !c.is_control() && self.fields[fi].value.len() < 200 {
+                        self.fields[fi].value.push(c);
+                    }
+                }
+            }
+            '\u{3}' if kind == FieldKind::Text => {
+                clip_set(self.fields[fi].value.clone());
+                return Act::Notice(String::from("Isi kolom disalin"));
+            }
+            c if editable && c.is_ascii() && !c.is_control() => {
+                if self.fields[fi].value.len() < 200 {
+                    self.fields[fi].value.push(c);
+                }
+            }
+            _ => return Act::None,
+        }
+        Act::Redraw
+    }
+
+    fn back(&mut self) {
+        if let Some(prev) = self.history.pop() {
+            self.go(&prev, false);
+        }
+    }
+
+    fn apply(&mut self, r: http::PageResult) {
+        if self.history.last() == Some(&r.url) {
+            self.history.pop(); // halaman menggantikan dirinya sendiri (mis. setelah kirim formulir): jangan menumpuk di riwayat
+        }
+        self.focus_field = None;
+        self.cur = r.url.clone();
+        self.url = r.url.clone();
+        self.scroll = 0;
+        match r.error {
+            Some(e) => {
+                self.text = format!("Tidak bisa membuka halaman.\n\n{}\n\nAlamat: {}", e, r.url);
+                self.title = String::new();
+                self.links.clear();
+                self.forms.clear();
+                self.fields.clear();
+                self.status = format!("Gagal: {}", e);
+            }
+            None => {
+                self.status = format!("HTTP {}{}  |  {} tautan", r.status, if r.truncated { " (terpotong)" } else { "" }, r.links.len());
+                self.title = r.title;
+                self.text = r.text;
+                self.links = r.links;
+                self.forms = r.forms;
+                self.fields = r.fields;
+            }
+        }
+        self.widths = self.fields.iter().map(|f| match f.kind {
+            FieldKind::Hidden => 0,
+            FieldKind::Submit => f.label.len() + 2,
+            _ => f.size,
+        }).collect();
+        self.labels = self.fields.iter().map(|f| if f.kind == FieldKind::Submit { f.label.clone() } else { String::new() }).collect();
+        self.relayout();
+    }
+
+    /// Periksa pemuatan yang berjalan dan sesuaikan tata letak dengan lebar jendela.
+    fn poll(&mut self, cols: usize) -> bool {
+        let mut changed = false;
+        if let Some(id) = self.job {
+            match sched::drain(id) {
+                Some((_, true, _)) => {
+                    sched::release(id);
+                    self.job = None;
+                    if let Some(r) = http::take_result(id) {
+                        self.apply(r);
+                    }
+                    changed = true;
+                }
+                Some(_) => {}
+                None => {
+                    self.job = None;
+                    changed = true;
+                }
+            }
+        }
+        let cols = cols.max(8);
+        if cols != self.cols {
+            self.cols = cols;
+            if !self.text.is_empty() {
+                self.relayout();
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn cancel(&self) {
+        if let Some(id) = self.job {
+            sched::kill(id);
+            sched::detach(id);
+        }
+    }
+
+    fn rows(bh: i32) -> usize {
+        (((bh - BR_TOP - 24) / LH).max(1)) as usize
+    }
+
+    fn max_scroll(&self, rows: usize) -> usize {
+        self.lines.len().saturating_sub(rows)
+    }
+
+    fn key(&mut self, k: char, bh: i32) -> Act {
+        let rows = Self::rows(bh);
+        let maxs = self.max_scroll(rows);
+        match k {
+            '\u{11}' => return Act::Close, // Ctrl+Q
+            '\u{c}' => {
+                self.focus_url = true; // Ctrl+L
+                self.focus_field = None;
+                return Act::Redraw;
+            }
+            _ => {}
+        }
+        if let Some(fi) = self.focus_field {
+            return self.field_key(fi, k);
+        }
+        if self.focus_url {
+            match k {
+                '\n' => {
+                    let t = self.url.clone();
+                    self.focus_url = false;
+                    self.go(&t, true);
+                }
+                '\t' => self.focus_url = false,
+                '\u{8}' => {
+                    self.url.pop();
+                }
+                '\u{16}' => {
+                    let t = clip_get();
+                    for c in t.lines().next().unwrap_or("").chars() {
+                        if c.is_ascii() && !c.is_control() && self.url.len() < 200 {
+                            self.url.push(c);
+                        }
+                    }
+                }
+                '\u{3}' => {
+                    clip_set(self.url.clone());
+                    return Act::Notice(String::from("Alamat disalin"));
+                }
+                c if c.is_ascii() && !c.is_control() => {
+                    if self.url.len() < 200 {
+                        self.url.push(c);
+                    }
+                }
+                _ => return Act::None,
+            }
+            return Act::Redraw;
+        }
+        match k {
+            input::UP => self.scroll = self.scroll.saturating_sub(1),
+            input::DOWN => self.scroll = (self.scroll + 1).min(maxs),
+            input::PGUP => self.scroll = self.scroll.saturating_sub(rows.saturating_sub(1).max(1)),
+            input::PGDN => self.scroll = (self.scroll + rows.saturating_sub(1).max(1)).min(maxs),
+            input::HOME => self.scroll = 0,
+            input::END => self.scroll = maxs,
+            '\u{8}' => self.back(),
+            '\u{12}' => {
+                // Ctrl+R: muat ulang
+                let u = self.cur.clone();
+                if !u.is_empty() {
+                    self.go(&u, false);
+                }
+            }
+            _ => return Act::None,
+        }
+        Act::Redraw
+    }
+
+    fn click(&mut self, bw: i32, bh: i32, x: i32, y: i32) -> Act {
+        let rows = Self::rows(bh);
+        let maxs = self.max_scroll(rows);
+        self.focus_field = None; // klik di luar kolom melepas fokusnya (klik pada kolom memasangnya lagi di bawah)
+        if (6..28).contains(&y) {
+            if x < 40 {
+                self.focus_url = false;
+                self.back();
+            } else if x >= bw - 80 {
+                self.focus_url = false;
+                let t = self.url.clone();
+                self.go(&t, true);
+            } else {
+                self.focus_url = true;
+            }
+            return Act::Redraw;
+        }
+        self.focus_url = false;
+        if y >= BR_TOP && y < BR_TOP + rows as i32 * LH {
+            if x >= bw - 18 {
+                // tombol gulir kecil di tepi kanan
+                if y < BR_TOP + 18 {
+                    self.scroll = self.scroll.saturating_sub(3);
+                } else if y >= BR_TOP + rows as i32 * LH - 18 {
+                    self.scroll = (self.scroll + 3).min(maxs);
+                }
+                return Act::Redraw;
+            }
+            let row = ((y - BR_TOP) / LH) as usize;
+            let col = ((x - 8).max(0) / char_w() as i32) as usize;
+            // cari dulu apa yang terkena klik, baru bertindak (tidak meminjam self.lines saat memanggil metode &mut self)
+            let mut hit: Option<Style> = None;
+            if let Some(line) = self.lines.get(self.scroll + row) {
+                let mut c0 = 0;
+                for sp in line {
+                    let n = sp.text.chars().count();
+                    if col >= c0 && col < c0 + n {
+                        hit = Some(sp.style);
+                        break;
+                    }
+                    c0 += n;
+                }
+            }
+            match hit {
+                Some(Style::Link(k)) => {
+                    if let Some(u) = self.links.get(k.wrapping_sub(1)).cloned() {
+                        self.go(&u, true);
+                    }
+                }
+                Some(Style::Input(k)) => self.focus_field = Some(k),
+                Some(Style::Button(k)) => self.submit(k, true),
+                _ => {}
+            }
+        }
+        Act::Redraw
+    }
+}
+
+const HEX: &[u8; 16] = b"0123456789ABCDEF";
+
+/// Kode persen untuk application/x-www-form-urlencoded: huruf, angka dan -_.~ apa adanya, spasi jadi '+', sisanya %XX.
+fn urlencode(s: &str, out: &mut String) {
+    for &c in s.as_bytes() {
+        match c {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(c as char),
+            b' ' => out.push('+'),
+            _ => {
+                out.push('%');
+                out.push(HEX[(c >> 4) as usize] as char);
+                out.push(HEX[(c & 15) as usize] as char);
+            }
+        }
+    }
+}
+
+/// Teks yang tampak di kolom: sandi disamarkan, dan bila terlalu panjang hanya ujung belakangnya (tempat mengetik).
+fn field_display(f: &html::FieldDef, max: usize) -> String {
+    let v: String = if f.kind == FieldKind::Password { "*".repeat(f.value.len()) } else { f.value.clone() };
+    if v.len() > max {
+        String::from(&v[v.len() - max..])
+    } else {
+        v
+    }
+}
+
+fn draw_browser(s: &mut Surface, w: &Window, b: &Browser) {
+    let (bw, bh) = body_dims(w);
+    let (ox, oy) = (w.x + 1, w.y + TITLE_H);
+    let cw = char_w() as i32;
+    let acc = accent();
+    let field_bg: Rgb = (10, 16, 18);
+
+    // bilah alamat: [<]  [alamat.........]  [Buka]
+    button(s, ox, oy, 8, 28, "<");
+    let fw = (bw - 44 - 88).max(40);
+    let border = if b.focus_url { acc } else { (60, 76, 76) };
+    s.fill_i(ox + 44, oy + 6, fw, 22, border);
+    s.fill_i(ox + 45, oy + 7, fw - 2, 20, field_bg);
+    let maxc = ((fw - 12) / cw).max(4) as usize;
+    let shown = if b.url.len() > maxc { &b.url[b.url.len() - maxc..] } else { b.url.as_str() };
+    s.text_i(ox + 50, oy + 9, shown, WHITE, field_bg);
+    if b.focus_url {
+        let cx = ox + 50 + shown.len() as i32 * cw;
+        s.fill_i(cx, oy + 9 + LH - 4, cw, 2, acc);
+    }
+    button(s, ox, oy, bw - 80, 72, "Buka");
+
+    // isi halaman
+    let rows = Browser::rows(bh);
+    for r in 0..rows {
+        let Some(line) = b.lines.get(b.scroll + r) else { break };
+        let y = oy + BR_TOP + r as i32 * LH;
+        let mut col = 0i32;
+        for sp in line {
+            let x = ox + 8 + col * cw;
+            let n = sp.text.chars().count() as i32;
+            match sp.style {
+                Style::Normal => s.text_i(x, y, &sp.text, WHITE, BODY_BG),
+                Style::Heading => s.text_i(x, y, &sp.text, acc, BODY_BG),
+                Style::Link(_) => {
+                    s.text_i(x, y, &sp.text, LINK_COLOR, BODY_BG);
+                    s.fill_i(x, y + LH - 4, n * cw, 1, LINK_COLOR);
+                }
+                Style::Input(k) => {
+                    let focused = b.focus_field == Some(k);
+                    let frame: Rgb = if focused { acc } else { (90, 110, 110) };
+                    s.fill_i(x, y - 1, n * cw, LH, frame);
+                    s.fill_i(x + 1, y, n * cw - 2, LH - 2, field_bg);
+                    let shown = b.fields.get(k).map(|f| field_display(f, (n as usize).saturating_sub(2))).unwrap_or_default();
+                    s.text_i(x + 3, y, &shown, WHITE, field_bg);
+                    if focused {
+                        s.fill_i(x + 3 + shown.len() as i32 * cw, y + LH - 5, cw, 2, acc);
+                    }
+                }
+                Style::Button(k) => {
+                    let focused = b.focus_field == Some(k);
+                    let bg: Rgb = if focused { acc } else { (acc.0 / 2, acc.1 / 2, acc.2 / 2) };
+                    s.fill_i(x, y - 1, n * cw, LH, bg);
+                    s.text_i(x, y, &sp.text, WHITE, bg);
+                }
+            }
+            col += n;
+        }
+    }
+
+    // tombol gulir + penunjuk posisi
+    let top_y = oy + BR_TOP;
+    let bot_y = oy + BR_TOP + rows as i32 * LH - 16;
+    s.fill_i(ox + bw - 18, top_y, 14, 14, (28, 46, 46));
+    s.text_i(ox + bw - 16, top_y - 1, "^", WHITE, (28, 46, 46));
+    s.fill_i(ox + bw - 18, bot_y, 14, 14, (28, 46, 46));
+    s.text_i(ox + bw - 16, bot_y - 2, "v", WHITE, (28, 46, 46));
+
+    // baris status
+    let pos = if b.lines.is_empty() { String::new() } else { format!("  [{}/{}]", b.scroll + 1, b.lines.len()) };
+    let st = format!("{}{}", b.status, pos);
+    s.text_i(ox + 8, oy + bh - 20, &trunc(&st, ((bw - 16) / cw).max(8) as usize), GRAY, BODY_BG);
+}
+
 // ============================ Monitor Tugas ============================
 
 const TASK_ROWS_Y: i32 = 50;
@@ -1045,6 +1657,7 @@ pub fn draw_body(s: &mut Surface, ui: &Ui, w: &Window) {
         App::Settings => draw_settings(s, w),
         App::Terminal(t) => draw_terminal(s, w, t),
         App::Tasks(t) => draw_tasks(s, w, t),
+        App::Browser(b) => draw_browser(s, w, b),
     }
 }
 
@@ -1091,14 +1704,17 @@ pub fn poll(w: &mut Window) -> bool {
     let cols = ((bw - 16) / char_w() as i32).max(8) as usize;
     match &mut w.app {
         App::Terminal(t) => t.poll(cols),
+        App::Browser(b) => b.poll(cols.saturating_sub(2)),
         _ => false,
     }
 }
 
 /// Dipanggil saat jendela ditutup.
 pub fn on_close(w: &Window) {
-    if let App::Terminal(t) = &w.app {
-        t.cancel();
+    match &w.app {
+        App::Terminal(t) => t.cancel(),
+        App::Browser(b) => b.cancel(),
+        _ => {}
     }
 }
 
@@ -1110,6 +1726,7 @@ pub fn key(w: &mut Window, k: char) -> Act {
         App::Editor(e) => e.key(k, bw, bh),
         App::Terminal(t) => t.key(k, bw, bh),
         App::Tasks(t) => t.key(k),
+        App::Browser(b) => b.key(k, bh),
         _ => Act::None,
     }
 }
@@ -1123,6 +1740,7 @@ pub fn click(w: &mut Window, x: i32, y: i32, double: bool) -> Act {
         App::Settings => click_settings(x, y),
         App::Terminal(t) => t.click(bh, x, y),
         App::Tasks(t) => t.click(x, y),
+        App::Browser(b) => b.click(bw, bh, x, y),
         App::Info => Act::None,
     }
 }

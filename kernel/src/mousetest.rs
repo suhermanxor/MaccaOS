@@ -4,7 +4,7 @@
 use crate::console::{self, MINT, WHITE};
 use crate::cursor::Cursor;
 use crate::gfx::Surface;
-use crate::{input, mouse};
+use crate::{i2c_hid, input, mouse};
 use alloc::format;
 
 const BG: (u8, u8, u8) = (12, 18, 20);
@@ -63,6 +63,7 @@ pub fn run() {
                 }
             }
 
+            i2c_hid::poll();
             let m = mouse::snapshot();
             if m.seq != last_seq {
                 last_seq = m.seq;

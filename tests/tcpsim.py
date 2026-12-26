@@ -111,7 +111,7 @@ class Client:
         if c.state=='TimeWait' and now>=c.tw: c.state='Closed'; return
         if c.state in('Closed','TimeWait') or c.deadline==0 or now<c.deadline: return
         c.retries+=1
-        if c.retries>6: c.state='Closed'; c.error='timeout'; c.deadline=0; return
+        if c.retries>10: c.state='Closed'; c.error='timeout'; c.deadline=0; return
         c.rto=min(c.rto*2,800); c.cwnd=c.mss; c.deadline=now+c.rto
         if c.state=='SynSent': s.xmit(now,c.iss,SYN,b'',True); return
         inflight=(c.snd_nxt-c.snd_una)&M; di=inflight-(1 if c.fin_sent else 0)

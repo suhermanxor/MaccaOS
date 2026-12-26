@@ -9,8 +9,8 @@
 //!
 //! Lokasi yang dipakai, berurutan:
 //!   1. disk/partisi yang sudah bertanda MaccaFS,
-//!   2. partisi bertipe MaccaOS (MBR 0xDA / GPT GUID khusus) yang area MaccaFS-nya kosong,
-//!   3. disk TANPA tabel partisi yang seluruh area MaccaFS-nya kosong total.
+//!   2. partisi bertipe MaccaOS (MBR 0xDA / GPT GUID khusus) yang sektor awalnya kosong,
+//!   3. disk TANPA tabel partisi yang sektor 0-nya kosong total.
 //! Keselamatan: partisi/disk lain (Windows, Linux, data apa pun, boot sector 0x55AA)
 //! TIDAK PERNAH ditulis. Format selalu butuh perintah eksplisit `format yes`.
 
@@ -52,25 +52,6 @@ fn log(line: &str) {
     let mut g = BOOT_LOG.lock();
     g.push_str(line);
     g.push('\n');
-}
-
-/// `true` hanya kalau SELURUH area yang bisa ditulis MaccaFS (`MIN_SECTORS` sektor mulai `base`)
-/// berisi nol. Sektor 0 saja tidak cukup: ext4 tanpa tabel partisi, misalnya, membiarkannya kosong.
-/// Gagal membaca dianggap "tidak kosong".
-fn area_is_zero(d: &Drive, base: u32) -> bool {
-    let mut buf = vec![0u8; 8 * 512];
-    let total = MIN_SECTORS as u32;
-    let mut done = 0u32;
-    while done < total {
-        let n = (total - done).min(8);
-        let chunk = &mut buf[..n as usize * 512];
-        let Some(lba) = base.checked_add(done) else { return false };
-        if d.read(lba, chunk).is_err() || chunk.iter().any(|&b| b != 0) {
-            return false;
-        }
-        done += n;
-    }
-    true
 }
 
 fn fnv1a(data: &[u8]) -> u32 {
@@ -199,31 +180,30 @@ fn scan(drives: Vec<Drive>) -> (bool, String, Option<RamFs>) {
             if &psb[0..8] == SB_MAGIC {
                 return mount(d, p.start as u32, &desc);
             }
-            if area_is_zero(&d, p.start as u32) {
+            if psb.iter().all(|&b| b == 0) {
                 if cand.is_none() {
                     cand = Some(p.start as u32);
                 }
             } else {
-                log("      area partisi berisi data lain atau tidak terbaca: DIABAIKAN (aman)");
+                log("      awal partisi berisi data lain: DIABAIKAN (aman)");
             }
         }
 
         // 3. Disk tanpa tabel partisi dan kosong total
         if parts.is_empty() {
+            let all_zero = sb.iter().all(|&b| b == 0);
             let has_mbr = sb[510] == 0x55 && sb[511] == 0xAA;
-            let big_enough = d.sectors >= MIN_SECTORS;
-            let empty = !has_mbr && big_enough && area_is_zero(&d, 0);
             let verdict = if has_mbr {
                 "punya boot sector/tabel partisi: DIABAIKAN (aman)"
-            } else if !big_enough {
-                "terlalu kecil (minimal sekitar 2 MiB)"
-            } else if !empty {
-                "berisi data lain atau tidak terbaca: DIABAIKAN (aman)"
+            } else if !all_zero {
+                "berisi data lain: DIABAIKAN (aman)"
+            } else if d.sectors < MIN_SECTORS {
+                "kosong, tapi terlalu kecil (minimal sekitar 2 MiB)"
             } else {
                 "KOSONG (tanpa partisi): kandidat disk data"
             };
             log(&format!("  {}: {}", desc, verdict));
-            if empty {
+            if all_zero && d.sectors >= MIN_SECTORS {
                 cand = Some(0);
             }
         } else if cand.is_none() {
@@ -398,12 +378,12 @@ pub fn format_with(fs: &RamFs) -> Result<(), &'static str> {
         let base = disk.base;
         let mut sb = [0u8; 512];
         disk.drive.read(base, &mut sb).map_err(|e| e.msg())?;
-        if base == 0 && sb[510] == 0x55 && sb[511] == 0xAA {
-            return Err("sektor 0 berisi tabel partisi/boot: menolak memformat");
-        }
-        // Periksa lagi tepat sebelum menulis. Memformat ulang MaccaFS tetap diizinkan.
-        if &sb[0..8] != SB_MAGIC && !area_is_zero(&disk.drive, base) {
-            return Err("area data tidak kosong: menolak memformat");
+        if base == 0 {
+            if sb[510] == 0x55 && sb[511] == 0xAA {
+                return Err("sektor 0 berisi tabel partisi/boot: menolak memformat");
+            }
+        } else if &sb[0..8] != SB_MAGIC && !sb.iter().all(|&b| b == 0) {
+            return Err("awal partisi berisi data lain: menolak memformat");
         }
         let mut s0 = [0u8; 512];
         s0[0..8].copy_from_slice(SB_MAGIC);

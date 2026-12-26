@@ -1,6 +1,6 @@
 use crate::allocator::ALLOCATOR;
 use crate::fs::{join, resolve, FsError, Kind, RamFs, FS, MAX_TOTAL};
-use crate::{console, editor, gui, http, input, mouse, mousetest, net, persist, power, rtc, sched, splash, timer, usb};
+use crate::{console, editor, gui, http, httpd, input, mouse, mousetest, net, persist, power, rtc, sched, splash, timer, usb};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -185,11 +185,31 @@ pub fn execute_nofs(line: &str, cwd: &str) -> bool {
             },
         },
         "arp" => println!("{}", net::arp_table()),
+        "httpd" => match a {
+            Some("start") => {
+                let port = b.and_then(|x| x.parse::<u16>().ok()).unwrap_or(httpd::DEFAULT_PORT);
+                match httpd::start(port, c == Some("lokal")) {
+                    Ok(m) => println!("{}", m),
+                    Err(e) => println!("httpd: {}", e),
+                }
+            }
+            Some("stop") => println!("{}", httpd::stop()),
+            Some("log") => println!("{}", httpd::log_text()),
+            _ => println!("{}", httpd::status()),
+        },
         "curl" => {
-            let (headers, url) = if a == Some("-i") { (true, b) } else { (false, a) };
+            let (mut headers, mut data, mut url) = (false, None, None);
+            let mut it = line.split_whitespace().skip(1);
+            while let Some(t) = it.next() {
+                match t {
+                    "-i" => headers = true,
+                    "-d" => data = it.next(),
+                    u => url = Some(u),
+                }
+            }
             match url {
-                Some(u) => http::curl(u, headers),
-                None => println!("pakai: curl [-i] <http://alamat>   (HTTPS belum didukung)"),
+                Some(u) => http::curl(u, headers, data),
+                None => println!("pakai: curl [-i] [-d data] <http://alamat>   (data tanpa spasi, pakai + untuk spasi; HTTPS belum didukung)"),
             }
         }
         "wget" => match a {
@@ -300,7 +320,8 @@ pub fn execute(line: &str, ram_mib: u64, history: &[String], fs: &mut RamFs, cwd
             println!("Disk   : disk [scan], sync (simpan sekarang), format yes, usb [on]");
             println!("Tugas  : ps, kill <id>, sleep <detik>, count <n>, bg <sleep|count|ping ...>");
             println!("Jaringan: ifconfig [ip [gateway [mask]]], dhcp, dns [ip], arp, ping <ip|nama> [n], nslookup <nama>");
-            println!("Web    : curl [-i] <url>, wget <url> [berkas], web <url|nomor>   (http:// saja)");
+            println!("Web    : curl [-i] [-d data] <url>, wget <url> [berkas], web <url|nomor>   (http:// saja)");
+            println!("Server : httpd start [port] [lokal] | stop | status | log   (melayani /www; halaman /status)");
         }
         "clear" => console::clear(),
         "echo" => println!("{}", args_after(line, 1)),

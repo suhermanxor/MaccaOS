@@ -168,14 +168,18 @@ fn dechunk(raw: &[u8]) -> Vec<u8> {
     out
 }
 
-fn fetch(u: &Url, ip: [u8; 4], max_body: usize) -> Result<Response, String> {
+fn fetch(method: &str, u: &Url, ip: [u8; 4], body: Option<&[u8]>, max_body: usize) -> Result<Response, String> {
     let id = net::tcp_connect(ip, u.port, 8000).map_err(String::from)?;
     let host_hdr = if u.port == 80 { u.host.clone() } else { format!("{}:{}", u.host, u.port) };
-    let req = format!(
-        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: MaccaOS/0.1\r\nAccept: */*\r\nConnection: close\r\n\r\n",
-        u.path, host_hdr
-    );
-    if let Err(e) = net::tcp_write(id, req.as_bytes()) {
+    let mut req = format!("{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: MaccaOS/0.1\r\nAccept: */*\r\nConnection: close\r\n", method, u.path, host_hdr).into_bytes();
+    if let Some(b) = body {
+        req.extend_from_slice(format!("Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n", b.len()).as_bytes());
+    }
+    req.extend_from_slice(b"\r\n");
+    if let Some(b) = body {
+        req.extend_from_slice(b);
+    }
+    if let Err(e) = net::tcp_write(id, &req) {
         net::tcp_close(id);
         return Err(String::from(e));
     }
@@ -253,22 +257,32 @@ fn fetch(u: &Url, ip: [u8; 4], max_body: usize) -> Result<Response, String> {
     Ok(Response { status, headers, body, url: u.display(), truncated })
 }
 
-/// GET dengan pengalihan otomatis (maks 5). `max_body` = batas ukuran badan yang disimpan.
-pub fn get(url: &str, max_body: usize) -> Result<Response, String> {
+/// Permintaan HTTP dengan pengalihan otomatis (maks 5). `max_body` = batas ukuran badan jawaban yang disimpan.
+/// Perilaku seperti peramban: setelah POST, pengalihan 301/302/303 diikuti dengan GET; 307/308 (yang menuntut
+/// POST diulang) TIDAK diikuti otomatis, jawabannya dikembalikan apa adanya.
+pub fn request(method: &str, url: &str, body: Option<&[u8]>, max_body: usize) -> Result<Response, String> {
     let mut cur = String::from(url);
+    let mut method = String::from(method);
+    let mut body: Option<Vec<u8>> = body.map(|b| b.to_vec());
     for hop in 0..6 {
         let u = parse_url(&cur).map_err(String::from)?;
         let ip = net::resolve_host(&u.host).ok_or_else(|| format!("tidak bisa menemukan host {} (cek: dns, ifconfig)", u.host))?;
-        let r = fetch(&u, ip, max_body)?;
+        let r = fetch(&method, &u, ip, body.as_deref(), max_body)?;
         if matches!(r.status, 301 | 302 | 303 | 307 | 308) {
+            if matches!(r.status, 307 | 308) && body.is_some() {
+                return Ok(r);
+            }
             if let Some(loc) = header(&r.headers, "location") {
                 if hop == 5 {
                     return Err(String::from("terlalu banyak pengalihan"));
                 }
                 match join_url(&u, loc) {
                     Some(next) => {
-                        println!("-> {}", next);
                         cur = next;
+                        if matches!(r.status, 301 | 302 | 303) && method != "GET" && method != "HEAD" {
+                            method = String::from("GET");
+                            body = None;
+                        }
                         continue;
                     }
                     None => return Err(format!("pengalihan ke alamat tidak dikenal: {}", loc)),
@@ -278,6 +292,11 @@ pub fn get(url: &str, max_body: usize) -> Result<Response, String> {
         return Ok(r);
     }
     Err(String::from("terlalu banyak pengalihan"))
+}
+
+/// GET dengan pengalihan otomatis.
+pub fn get(url: &str, max_body: usize) -> Result<Response, String> {
+    request("GET", url, None, max_body)
 }
 
 /// Ubah byte jadi teks ASCII yang aman ditampilkan (karakter non-ASCII jadi '?').
@@ -299,15 +318,15 @@ pub fn to_text(b: &[u8]) -> String {
 // ============================ perintah ============================
 
 /// `curl [-i] <url>`: tampilkan badan (maks 64 KiB) sebagai teks.
-pub fn curl(url: &str, show_headers: bool) {
-    let r = match get(url, 64 * 1024) {
+pub fn curl(url: &str, show_headers: bool, data: Option<&str>) {
+    let r = match request(if data.is_some() { "POST" } else { "GET" }, url, data.map(|d| d.as_bytes()), 64 * 1024) {
         Ok(r) => r,
         Err(e) => {
             println!("curl: {}", e);
             return;
         }
     };
-    println!("HTTP {} ({} byte{})", r.status, r.body.len(), if r.truncated { ", terpotong" } else { "" });
+    println!("HTTP {} ({} byte{})  {}", r.status, r.body.len(), if r.truncated { ", terpotong" } else { "" }, r.url);
     if show_headers {
         for (k, v) in &r.headers {
             println!("{}: {}", k, v);
@@ -390,7 +409,7 @@ pub fn browse(url: &str) {
         Ok(b) => b,
         Err(_) => return,
     };
-    let page = html::render(&text, &base);
+    let page = html::render(&text, &base, false);
     println!("== {} ==", if page.title.is_empty() { r.url.as_str() } else { page.title.as_str() });
     println!("{}", page.text);
     if !page.links.is_empty() {
@@ -400,4 +419,84 @@ pub fn browse(url: &str) {
         }
     }
     *LAST_LINKS.lock() = page.links;
+}
+
+// ============================ untuk peramban GUI ============================
+
+/// Hasil pemuatan satu halaman oleh tugas pemuat (teks sudah memuat penanda tautan/judul).
+pub struct PageResult {
+    pub url: String,
+    pub status: u16,
+    pub title: String,
+    pub text: String,
+    pub links: Vec<String>,
+    pub error: Option<String>,
+    pub truncated: bool,
+    pub forms: Vec<html::FormDef>,
+    pub fields: Vec<html::FieldDef>,
+}
+
+static RESULTS: Mutex<Vec<(u32, PageResult)>> = Mutex::new(Vec::new());
+
+/// Muat `url` (GET, atau POST bila `body` ada) dan susun halamannya (dipanggil dari tugas latar belakang).
+pub fn fetch_page_req(method: &str, url: &str, body: Option<&[u8]>) -> PageResult {
+    let mut res = PageResult {
+        url: String::from(url),
+        status: 0,
+        title: String::new(),
+        text: String::new(),
+        links: Vec::new(),
+        error: None,
+        truncated: false,
+        forms: Vec::new(),
+        fields: Vec::new(),
+    };
+    let r = match request(method, url, body, 160 * 1024) {
+        Ok(r) => r,
+        Err(e) => {
+            res.error = Some(e);
+            return res;
+        }
+    };
+    res.url = r.url.clone();
+    res.status = r.status;
+    res.truncated = r.truncated;
+    let ctype = header(&r.headers, "content-type").unwrap_or("").to_ascii_lowercase();
+    let text = to_text(&r.body);
+    let textual = ctype.is_empty() || ctype.starts_with("text/") || ctype.contains("json") || ctype.contains("xml") || ctype.contains("javascript");
+    if !textual {
+        res.text = format!("[Tipe konten {} tidak bisa ditampilkan di peramban. Unduh dengan: wget {}]", ctype, r.url);
+        return res;
+    }
+    if ctype.contains("html") || text.trim_start().starts_with('<') {
+        match parse_url(&r.url) {
+            Ok(base) => {
+                let p = html::render(&text, &base, true);
+                res.title = p.title;
+                res.text = p.text;
+                res.links = p.links;
+                res.forms = p.forms;
+                res.fields = p.fields;
+            }
+            Err(_) => res.text = text,
+        }
+    } else {
+        res.text = text;
+    }
+    res
+}
+
+/// Simpan hasil untuk tugas yang sedang berjalan (maks 4 hasil tersimpan; yang terlama dibuang).
+pub fn store_result(r: PageResult) {
+    let mut g = RESULTS.lock();
+    if g.len() >= 4 {
+        g.remove(0);
+    }
+    g.push((sched::current_id(), r));
+}
+
+pub fn take_result(id: u32) -> Option<PageResult> {
+    let mut g = RESULTS.lock();
+    let i = g.iter().position(|(k, _)| *k == id)?;
+    Some(g.remove(i).1)
 }
