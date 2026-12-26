@@ -617,7 +617,12 @@ const LINK_COLOR: Rgb = (120, 170, 240);
 #[derive(Clone, Copy, PartialEq)]
 enum Style {
     Normal,
+    Title, // h1
     Heading,
+    Bold,
+    Code,
+    Bullet,
+    Rule, // hr
     Link(usize),
     Input(usize),  // kolom formulir (indeks ke Browser.fields)
     Button(usize), // tombol kirim
@@ -669,7 +674,8 @@ fn layout(text: &str, cols: usize, widths: &[usize], labels: &[String]) -> Vec<V
     let mut lines: Vec<Vec<Span>> = vec![Vec::new()];
     let (mut width, mut space) = (0usize, false);
     let mut word: Vec<(char, Style)> = Vec::new();
-    let (mut link, mut head) = (None::<usize>, false);
+    let (mut link, mut head) = (None::<usize>, None::<Style>);
+    let (mut bold, mut code) = (false, false);
     let mut it = text.chars();
     while let Some(c) = it.next() {
         match c {
@@ -712,8 +718,20 @@ fn layout(text: &str, cols: usize, widths: &[usize], labels: &[String]) -> Vec<V
                 }
             }
             '\u{3}' => link = None,
-            '\u{4}' => head = true,
-            '\u{5}' => head = false,
+            '\u{4}' => head = Some(Style::Heading),
+            '\u{12}' => head = Some(Style::Title),
+            '\u{5}' => head = None,
+            '\u{e}' => bold = true,
+            '\u{f}' => bold = false,
+            '\u{10}' => code = true,
+            '\u{11}' => code = false,
+            '\u{13}' => {
+                if let Some(line) = lines.last_mut() {
+                    line.push(Span { text: " ".repeat(cols), style: Style::Rule });
+                    width = cols;
+                }
+            }
+            '\u{14}' => word.push(('*', Style::Bullet)),
             '\n' => {
                 put_word(&mut lines, &mut width, &mut word, space, cols);
                 lines.push(Vec::new());
@@ -727,8 +745,12 @@ fn layout(text: &str, cols: usize, widths: &[usize], labels: &[String]) -> Vec<V
             c => {
                 let st = match link {
                     Some(n) => Style::Link(n),
-                    None if head => Style::Heading,
-                    None => Style::Normal,
+                    None => match head {
+                        Some(h) => h,
+                        None if code => Style::Code,
+                        None if bold => Style::Bold,
+                        None => Style::Normal,
+                    },
                 };
                 word.push((c, st));
             }
@@ -1177,7 +1199,23 @@ fn draw_browser(s: &mut Surface, w: &Window, b: &Browser) {
             let n = sp.text.chars().count() as i32;
             match sp.style {
                 Style::Normal => s.text_i(x, y, &sp.text, WHITE, BODY_BG),
-                Style::Heading => s.text_i(x, y, &sp.text, acc, BODY_BG),
+                Style::Title => {
+                    let band = scale(acc, 35);
+                    s.fill_i(x - 4, y - 1, n * cw + 8, LH, band);
+                    s.text_bold_i(x, y, &sp.text, WHITE, band);
+                }
+                Style::Heading => {
+                    s.text_bold_i(x, y, &sp.text, acc, BODY_BG);
+                    s.fill_i(x, y + LH - 3, n * cw, 2, scale(acc, 60));
+                }
+                Style::Bold => s.text_bold_i(x, y, &sp.text, WHITE, BODY_BG),
+                Style::Code => {
+                    let bg: Rgb = (32, 40, 52);
+                    s.fill_i(x, y - 1, n * cw, LH, bg);
+                    s.text_i(x, y, &sp.text, (240, 200, 120), bg);
+                }
+                Style::Bullet => s.fill_i(x + 1, y + 6, 5, 5, acc),
+                Style::Rule => s.fill_i(x, y + LH / 2, n * cw, 1, scale(acc, 60)),
                 Style::Link(_) => {
                     s.text_i(x, y, &sp.text, LINK_COLOR, BODY_BG);
                     s.fill_i(x, y + LH - 4, n * cw, 1, LINK_COLOR);

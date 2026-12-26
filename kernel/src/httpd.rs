@@ -30,20 +30,29 @@ static LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static HITS: AtomicU64 = AtomicU64::new(0);
 
 const INDEX_HTML: &str = "<html><head><title>MaccaOS - Beranda</title></head><body>\n\
-<h1>Halo dari MaccaOS!</h1>\n\
-<p>Halaman ini dilayani oleh <b>web server buatan sendiri</b> yang berjalan di dalam MaccaOS,\n\
-dan dibuka dengan <b>peramban buatan sendiri</b>. Tidak ada pihak ketiga, tidak ada sertifikat.</p>\n\
+<h1>MaccaOS: Intelligence your way</h1>\n\
+<p>Sistem operasi hobi untuk PC x86_64, ditulis dengan <b>Rust</b>. Halaman ini dilayani oleh server dan dibuka oleh peramban buatan sendiri.</p>\n\
+<hr>\n\
+<h2>Apa yang sudah ada</h2>\n\
+<ul>\n\
+<li><b>Desktop</b>: jendela, berkas, editor, terminal</li>\n\
+<li><b>Penyimpanan</b>: MaccaFS di disk ATA, SATA, atau USB</li>\n\
+<li><b>Jaringan</b>: ping, DHCP, DNS, TCP</li>\n\
+<li><b>Web</b>: peramban dan server HTTP (belum HTTPS)</li>\n\
+</ul>\n\
+<h2>Menuju microkernel</h2>\n\
+<p>Sekarang masih monolitik. Tujuannya memisahkan driver agar satu kerusakan tidak menjatuhkan seluruh sistem.</p>\n\
+<hr>\n\
 <h2>Coba</h2>\n\
 <ul>\n\
 <li><a href=\"/tentang.html\">Tentang MaccaOS</a></li>\n\
-<li><a href=\"/status\">Status sistem (halaman dinamis)</a></li>\n\
-<li><a href=\"/bukutamu\">Buku tamu (formulir yang dikirim dengan POST)</a></li>\n\
-<li><a href=\"/catatan.txt\">Berkas teks biasa</a></li>\n\
-<li><a href=\"/home/\">Folder /home?</a> (tidak ada: contoh halaman 404)</li>\n\
+<li><a href=\"/status\">Status sistem</a></li>\n\
+<li><a href=\"/bukutamu\">Buku tamu</a></li>\n\
+<li><a href=\"/catatan.txt\">Berkas teks</a></li>\n\
 </ul>\n\
-<p>Ubah isi halaman ini lewat jendela <b>Editor</b>: buka <code>/www/index.html</code>, simpan dengan Ctrl+S,\n\
-lalu muat ulang di peramban.</p>\n\
-</body></html>\n";
+<p>Ubah halaman ini di <code>/www/index.html</code>.</p>\n\
+</body></html>\n\
+";
 
 const TENTANG_HTML: &str = "<html><head><title>Tentang</title></head><body>\n\
 <h1>Tentang MaccaOS</h1>\n\

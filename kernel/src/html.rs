@@ -234,10 +234,17 @@ pub fn render(html: &str, base: &Url, rich: bool) -> Page {
                 }
                 "title" => in_title = !closing,
                 "br" => out.push('\n'),
+                "b" | "strong" if rich => out.push(if closing { '\u{f}' } else { '\u{e}' }),
+                "code" if rich => out.push(if closing { '\u{11}' } else { '\u{10}' }),
                 "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                     newline(&mut out, 2);
                     if rich {
-                        out.push(if closing { '\u{5}' } else { '\u{4}' });
+                        // h1 punya penanda sendiri; semua judul ditutup dengan \u{5}
+                        out.push(match (closing, name.as_str()) {
+                            (true, _) => '\u{5}',
+                            (false, "h1") => '\u{12}',
+                            _ => '\u{4}',
+                        });
                     }
                 }
                 "p" | "table" | "blockquote" => newline(&mut out, 2),
@@ -323,11 +330,11 @@ pub fn render(html: &str, base: &Url, rich: bool) -> Page {
                 }
                 "li" if !closing => {
                     newline(&mut out, 1);
-                    out.push_str("* ");
+                    out.push_str(if rich { "\u{14} " } else { "* " });
                 }
                 "hr" => {
                     newline(&mut out, 1);
-                    out.push_str("--------------------\n");
+                    out.push_str(if rich { "\u{13}\n" } else { "--------------------\n" });
                 }
                 "pre" => {
                     in_pre = !closing;

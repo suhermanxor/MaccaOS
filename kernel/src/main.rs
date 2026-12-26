@@ -62,6 +62,7 @@ const USB_AUTOINIT: bool = false;
 /// Minta alamat IP lewat DHCP otomatis saat boot (butuh server DHCP; menunggu beberapa detik kalau tidak ada).
 /// Default mati: konfigurasi awal statis cocok untuk QEMU. Alternatifnya, ketik `dhcp` kapan saja.
 const NET_DHCP: bool = false;
+use x86_64::structures::paging::FrameAllocator;
 use x86_64::VirtAddr;
 
 pub static BOOTLOADER_CONFIG: BootloaderConfig = {
@@ -93,8 +94,13 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     // Heap dulu (console butuh heap untuk buffer teks + scrollback)
     let mut mapper = unsafe { memory::init_mapper(phys_offset) };
     let mut frames = memory::BootFrameAllocator::new(regions);
-    allocator::init(&mut mapper, &mut frames).expect("inisialisasi heap gagal");
-    memory::install(mapper, frames, phys_offset); // dipakai driver disk (DMA + MMIO)
+    // Sisihkan frame bawah (di bawah 4 GiB) untuk DMA; heap mengambil frame sesudahnya
+    for _ in 0..allocator::LOW_FRAMES {
+        frames.allocate_frame().expect("RAM terlalu kecil");
+    }
+    let heap = allocator::init(&mut mapper, &mut frames, usable).expect("inisialisasi heap gagal");
+    let low = memory::BootFrameAllocator::limited(regions, allocator::LOW_FRAMES);
+    memory::install(mapper, low, phys_offset); // dipakai driver disk (DMA + MMIO)
     sched::init(); // tugas 0 = konteks boot ini
 
     // Pemakaian terakhir framebuffer -> buffer boleh 'static
@@ -146,7 +152,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     println!("Layar: {}x{} ({:?})", info.width, info.height, info.pixel_format);
     println!();
 
-    console::status(true, "Paging + heap 64 MiB aktif");
+    console::status(true, &format!("Paging + heap {} MiB aktif", heap / 1024 / 1024));
     console::status(true, "Console + scrollback 1000 baris aktif");
     console::status(true, "GDT + TSS dimuat");
     console::status(true, "IDT dimuat");

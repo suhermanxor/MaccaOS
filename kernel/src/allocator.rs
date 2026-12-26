@@ -8,14 +8,26 @@ use x86_64::VirtAddr;
 pub static ALLOCATOR: LockedHeap = LockedHeap::empty();
 
 pub const HEAP_START: usize = 0x_4444_4444_0000;
-pub const HEAP_SIZE: usize = 64 * 1024 * 1024; // 64 MiB
+const MIB: u64 = 1024 * 1024;
+const MIN_HEAP: u64 = 64 * MIB;
+
+/// Frame 4 KiB di bagian bawah RAM yang disisihkan untuk driver (DMA, tabel halaman MMIO).
+pub const LOW_FRAMES: usize = 8192; // 32 MiB
+
+/// Heap = RAM usable dikurangi cadangan (64 MiB + 1/256 RAM untuk tabel halaman heap).
+fn heap_size(usable: u64) -> usize {
+    let reserve = 64 * MIB + usable / 256;
+    (usable.saturating_sub(reserve).max(MIN_HEAP) & !4095) as usize
+}
 
 pub fn init(
     mapper: &mut impl Mapper<Size4KiB>,
     frames: &mut impl FrameAllocator<Size4KiB>,
-) -> Result<(), MapToError<Size4KiB>> {
+    usable: u64,
+) -> Result<usize, MapToError<Size4KiB>> {
+    let size = heap_size(usable);
     let start = VirtAddr::new(HEAP_START as u64);
-    let end = start + HEAP_SIZE as u64 - 1u64;
+    let end = start + size as u64 - 1u64;
     let pages = Page::range_inclusive(Page::containing_address(start), Page::containing_address(end));
 
     for page in pages {
@@ -24,6 +36,6 @@ pub fn init(
         unsafe { mapper.map_to(page, frame, flags, frames)?.flush() };
     }
 
-    unsafe { ALLOCATOR.lock().init(HEAP_START as *mut u8, HEAP_SIZE) };
-    Ok(())
+    unsafe { ALLOCATOR.lock().init(HEAP_START as *mut u8, size) };
+    Ok(size)
 }

@@ -140,6 +140,14 @@ impl<'a> Surface<'a> {
 
     /// `text` dengan koordinat bertanda; karakter yang berada di luar layar dilewati.
     pub fn text_i(&mut self, x: i32, y: i32, t: &str, fg: Rgb, bg: Rgb) {
+        self.text_weight_i(x, y, t, fg, bg, FontWeight::Regular);
+    }
+
+    pub fn text_bold_i(&mut self, x: i32, y: i32, t: &str, fg: Rgb, bg: Rgb) {
+        self.text_weight_i(x, y, t, fg, bg, FontWeight::Bold);
+    }
+
+    fn text_weight_i(&mut self, x: i32, y: i32, t: &str, fg: Rgb, bg: Rgb, weight: FontWeight) {
         let cw = char_w() as i32;
         if y < 0 || !self.visible(x, y, t.chars().count() as i32 * cw, 16) {
             return;
@@ -151,15 +159,19 @@ impl<'a> Surface<'a> {
             }
             let mut b = [0u8; 4];
             let st = ch.encode_utf8(&mut b);
-            self.text(cx as usize, y as usize, st, fg, bg);
+            self.text_weight(cx as usize, y as usize, st, fg, bg, weight);
         }
     }
 
     /// Teks dengan warna latar `bg` (anti-aliasing dicampur ke `bg`).
     pub fn text(&mut self, x: usize, y: usize, s: &str, fg: Rgb, bg: Rgb) {
+        self.text_weight(x, y, s, fg, bg, FontWeight::Regular);
+    }
+
+    fn text_weight(&mut self, x: usize, y: usize, s: &str, fg: Rgb, bg: Rgb, weight: FontWeight) {
         let cw = char_w();
         for (i, ch) in s.chars().enumerate() {
-            let Some(g) = get_raster(ch, FontWeight::Regular, RasterHeight::Size16) else {
+            let Some(g) = get_raster(ch, weight, RasterHeight::Size16) else {
                 continue;
             };
             for (gy, row) in g.raster().iter().enumerate() {

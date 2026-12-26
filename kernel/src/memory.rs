@@ -22,16 +22,25 @@ pub struct BootFrameAllocator {
     regions: &'static MemoryRegions,
     region: usize,
     next: Option<u64>,
+    left: usize, // sisa frame yang boleh dibagikan
 }
 
 impl BootFrameAllocator {
     pub fn new(regions: &'static MemoryRegions) -> Self {
-        Self { regions, region: 0, next: None }
+        Self { regions, region: 0, next: None, left: usize::MAX }
+    }
+
+    /// Hanya membagikan `count` frame pertama.
+    pub fn limited(regions: &'static MemoryRegions, count: usize) -> Self {
+        Self { left: count, ..Self::new(regions) }
     }
 }
 
 unsafe impl FrameAllocator<Size4KiB> for BootFrameAllocator {
     fn allocate_frame(&mut self) -> Option<PhysFrame> {
+        if self.left == 0 {
+            return None;
+        }
         loop {
             let r = self.regions.get(self.region)?;
             if r.kind != MemoryRegionKind::Usable {
@@ -47,6 +56,7 @@ unsafe impl FrameAllocator<Size4KiB> for BootFrameAllocator {
                 continue;
             }
             self.next = Some(addr + 4096);
+            self.left -= 1;
             return Some(PhysFrame::containing_address(PhysAddr::new(addr)));
         }
     }
