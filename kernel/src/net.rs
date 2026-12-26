@@ -301,10 +301,12 @@ impl Net {
                 let (src, dst) = ([f[26], f[27], f[28], f[29]], [f[30], f[31], f[32], f[33]]);
                 // Terima kalau ditujukan ke kita, broadcast, atau kita belum punya IP (DHCP)
                 let for_us = dst == self.ip || dst == [255; 4] || self.ip == [0; 4];
-                if ihl < 20 || f.len() < 14 + ihl + 8 || !for_us {
+                // Panjang IP menentukan akhir paket: sisa frame hanya padding Ethernet
+                let total = u16::from_be_bytes([f[16], f[17]]) as usize;
+                if ihl < 20 || total < ihl + 8 || f.len() < 14 + total || !for_us {
                     return;
                 }
-                let payload = &f[14 + ihl..];
+                let payload = &f[14 + ihl..14 + total];
                 let l2src = [f[6], f[7], f[8], f[9], f[10], f[11]];
                 match f[23] {
                     1 => match payload[0] {

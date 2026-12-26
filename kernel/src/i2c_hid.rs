@@ -171,7 +171,15 @@ impl Touchpad {
         if word(0) != 30 || word(2) != 0x0100 || max_input < 2 || max_input > MAX_INPUT {
             return Err(Error::BadDescriptor);
         }
+        let (rd_len, rd_reg) = (word(4) as usize, word(6));
         let mut tp = Touchpad { bus, addr, input_reg: word(8), cmd_reg: word(16), max_input };
+        // Pastikan ini mouse/touchpad (bukan layar sentuh atau perangkat lain).
+        if rd_len == 0 || rd_len > 4096 {
+            return Err(Error::BadDescriptor);
+        }
+        let mut rd = alloc::vec![0u8; rd_len];
+        tp.bus.transfer(addr, &rd_reg.to_le_bytes(), &mut rd)?;
+        let id = mouse_report_id(&rd).ok_or(Error::BadDescriptor)?;
 
         tp.command(0x00, 0x08)?; // SET_POWER: nyala
         (tp.bus.delay_us)(60_000);
@@ -179,6 +187,7 @@ impl Touchpad {
         (tp.bus.delay_us)(100_000);
         let mut ack = [0u8; 2];
         tp.bus.transfer(tp.addr, &[], &mut ack)?; // ambil jawaban reset (0x0000)
+        MOUSE_ID.store(id, Ordering::Relaxed);
         Ok(tp)
     }
 
@@ -220,11 +229,52 @@ impl Touchpad {
 
 // ===== Sambungan ke kernel =====
 
-/// Isi sesuai tabel ACPI laptop Anda.
-const ADDR: u8 = 0x00;
-const DESC_REG: u16 = 0x0000;
-/// Cocokkan dengan byte pertama `read_raw`.
-const MOUSE_ID: u8 = 0x01;
+// Deteksi otomatis tanpa ACPI: coba alamat yang umum dipakai touchpad.
+// Perangkat di alamat atau register lain tidak akan ditemukan.
+const ADDRS: [u8; 3] = [0x15, 0x2C, 0x20];
+const DESC_REGS: [u16; 3] = [0x0001, 0x0020, 0x0030];
+/// Report ID mouse hasil deteksi.
+static MOUSE_ID: AtomicU8 = AtomicU8::new(0);
+
+/// Cari report ID milik koleksi Mouse (usage page 0x01, usage 0x02) di report descriptor.
+/// `None` berarti bukan perangkat mouse, atau laporannya tidak memakai ID.
+fn mouse_report_id(desc: &[u8]) -> Option<u8> {
+    let (mut page, mut usage, mut depth, mut mouse_at) = (0u32, 0u32, 0u32, None::<u32>);
+    let mut i = 0;
+    while i < desc.len() {
+        let head = desc[i];
+        if head == 0xFE {
+            // item panjang: lewati
+            i += 3 + *desc.get(i + 1)? as usize;
+            continue;
+        }
+        let size = [0, 1, 2, 4][(head & 3) as usize];
+        let data = desc.get(i + 1..i + 1 + size)?;
+        let value = data.iter().rev().fold(0u32, |v, &b| (v << 8) | b as u32);
+        match head & 0xFC {
+            0x04 => page = value,
+            0x08 => usage = value,
+            0x84 if mouse_at.is_some() => return u8::try_from(value).ok(),
+            0xA0 => {
+                depth = depth.saturating_add(1);
+                if value == 1 && page == 1 && usage == 2 {
+                    mouse_at = Some(depth);
+                }
+                usage = 0;
+            }
+            0xC0 => {
+                if mouse_at == Some(depth) {
+                    mouse_at = None;
+                }
+                depth = depth.saturating_sub(1);
+            }
+            0x80 | 0x90 | 0xB0 => usage = 0, // item utama menghabiskan usage
+            _ => {}
+        }
+        i += 1 + size;
+    }
+    None
+}
 
 static TOUCHPAD: spin::Mutex<Option<Touchpad>> = spin::Mutex::new(None);
 
@@ -287,15 +337,18 @@ pub fn start() -> (bool, String) {
             log.push_str(" BAR gagal]");
             continue;
         };
-        match unsafe { I2c::new(base, delay_us) }.and_then(|bus| Touchpad::init(bus, ADDR, DESC_REG)) {
-            Ok(tp) => {
-                *TOUCHPAD.lock() = Some(tp);
-                mouse::set_available();
-                log.push_str(" OK]");
-                return (true, log);
+        for addr in ADDRS {
+            for reg in DESC_REGS {
+                let tp = unsafe { I2c::new(base, delay_us) }.and_then(|bus| Touchpad::init(bus, addr, reg));
+                if let Ok(tp) = tp {
+                    *TOUCHPAD.lock() = Some(tp);
+                    mouse::set_available();
+                    log.push_str(&format!(" OK addr={addr:02x} desc={reg:04x}]"));
+                    return (true, log);
+                }
             }
-            Err(e) => log.push_str(&format!(" {:x?}]", e)),
         }
+        log.push_str(" tidak ditemukan]");
     }
     (false, log)
 }
@@ -310,7 +363,7 @@ pub fn poll() {
     if LAST_TICK.swap(now, Ordering::Relaxed) == now {
         return;
     }
-    let report = TOUCHPAD.lock().as_mut().and_then(|tp| tp.poll(MOUSE_ID).ok().flatten());
+    let report = TOUCHPAD.lock().as_mut().and_then(|tp| tp.poll(MOUSE_ID.load(Ordering::Relaxed)).ok().flatten());
     if let Some(m) = report {
         let buttons = (m.left as u8) | ((m.right as u8) << 1);
         let changed = LAST_BUTTONS.swap(buttons, Ordering::Relaxed) != buttons;

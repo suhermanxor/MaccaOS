@@ -1,9 +1,11 @@
-//! Klien HTTP/1.1 sederhana di atas TCP: hanya `http://` (belum ada TLS/HTTPS). Mendukung
+//! Klien HTTP/1.1 sederhana di atas TCP, `http://` dan `https://` (lihat tls.rs). Mendukung
 //! GET, pengalihan (301/302/303/307/308), Content-Length, dan Transfer-Encoding: chunked.
 //! Perintah: `curl`, `wget`, dan `web` (penjelajah teks dengan tautan bernomor).
 
 use crate::html;
 use crate::net::{self, TcpRead};
+use crate::tls::Tls;
+use alloc::boxed::Box;
 use crate::{sched, timer};
 use alloc::format;
 use alloc::string::String;
@@ -11,6 +13,7 @@ use alloc::vec::Vec;
 use spin::Mutex;
 
 pub struct Url {
+    pub tls: bool, // https://
     pub host: String,
     pub port: u16,
     pub path: String,
@@ -18,32 +21,41 @@ pub struct Url {
 
 impl Url {
     pub fn display(&self) -> String {
-        if self.port == 80 {
-            format!("http://{}{}", self.host, self.path)
+        format!("{}{}", self.origin(), self.path)
+    }
+
+    fn scheme(&self) -> &'static str {
+        if self.tls { "https" } else { "http" }
+    }
+
+    fn default_port(&self) -> u16 {
+        if self.tls { 443 } else { 80 }
+    }
+
+    /// Nama host, ditambah port kalau bukan port bawaan.
+    fn authority(&self) -> String {
+        if self.port == self.default_port() {
+            self.host.clone()
         } else {
-            format!("http://{}:{}{}", self.host, self.port, self.path)
+            format!("{}:{}", self.host, self.port)
         }
     }
 
     fn origin(&self) -> String {
-        if self.port == 80 {
-            format!("http://{}", self.host)
-        } else {
-            format!("http://{}:{}", self.host, self.port)
-        }
+        format!("{}://{}", self.scheme(), self.authority())
     }
 }
 
 pub fn parse_url(s: &str) -> Result<Url, &'static str> {
     let s = s.trim();
-    let rest = if let Some(r) = s.strip_prefix("http://") {
-        r
-    } else if s.starts_with("https://") {
-        return Err("HTTPS belum didukung (butuh TLS); coba alamat yang berawalan http://");
+    let (tls, rest) = if let Some(r) = s.strip_prefix("http://") {
+        (false, r)
+    } else if let Some(r) = s.strip_prefix("https://") {
+        (true, r)
     } else if s.contains("://") {
-        return Err("skema URL tidak didukung (hanya http://)");
+        return Err("skema URL tidak didukung (hanya http:// dan https://)");
     } else {
-        s
+        (false, s)
     };
     let (hostport, path) = match rest.find('/') {
         Some(i) => (&rest[..i], &rest[i..]),
@@ -52,12 +64,12 @@ pub fn parse_url(s: &str) -> Result<Url, &'static str> {
     let path = path.split('#').next().unwrap_or("/");
     let (host, port) = match hostport.rsplit_once(':') {
         Some((h, p)) => (h, p.parse::<u16>().map_err(|_| "nomor port tidak valid")?),
-        None => (hostport, 80),
+        None => (hostport, if tls { 443 } else { 80 }),
     };
     if host.is_empty() {
         return Err("host kosong");
     }
-    Ok(Url { host: String::from(host), port, path: String::from(path) })
+    Ok(Url { tls, host: String::from(host), port, path: String::from(path) })
 }
 
 /// Gabungkan `href` (absolut, `//host`, `/path`, atau relatif) dengan URL dasar. None untuk tautan
@@ -72,7 +84,7 @@ pub fn join_url(base: &Url, href: &str) -> Option<String> {
         return Some(String::from(h));
     }
     if let Some(rest) = h.strip_prefix("//") {
-        return Some(format!("http://{}", rest));
+        return Some(format!("{}://{}", base.scheme(), rest));
     }
     if h.starts_with('/') {
         return Some(format!("{}{}", base.origin(), h));
@@ -168,9 +180,48 @@ fn dechunk(raw: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Koneksi ke server: TCP polos atau TLS di atasnya.
+enum Conn {
+    Plain(u32),
+    Secure(u32, Box<Tls>),
+}
+
+impl Conn {
+    fn write(&mut self, data: &[u8]) -> Result<(), String> {
+        match self {
+            Conn::Plain(id) => net::tcp_write(*id, data).map_err(String::from),
+            Conn::Secure(_, t) => t.write(data),
+        }
+    }
+
+    fn read(&mut self, out: &mut Vec<u8>, timeout_ms: u64) -> TcpRead {
+        match self {
+            Conn::Plain(id) => net::tcp_read(*id, out, timeout_ms),
+            Conn::Secure(_, t) => t.read(out, timeout_ms),
+        }
+    }
+
+    fn close(self) {
+        match self {
+            Conn::Plain(id) | Conn::Secure(id, _) => net::tcp_close(id),
+        }
+    }
+}
+
 fn fetch(method: &str, u: &Url, ip: [u8; 4], body: Option<&[u8]>, max_body: usize) -> Result<Response, String> {
     let id = net::tcp_connect(ip, u.port, 8000).map_err(String::from)?;
-    let host_hdr = if u.port == 80 { u.host.clone() } else { format!("{}:{}", u.host, u.port) };
+    let mut conn = if u.tls {
+        match Tls::connect(id, &u.host) {
+            Ok(t) => Conn::Secure(id, Box::new(t)),
+            Err(e) => {
+                net::tcp_close(id);
+                return Err(e);
+            }
+        }
+    } else {
+        Conn::Plain(id)
+    };
+    let host_hdr = u.authority();
     let mut req = format!("{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: MaccaOS/0.1\r\nAccept: */*\r\nConnection: close\r\n", method, u.path, host_hdr).into_bytes();
     if let Some(b) = body {
         req.extend_from_slice(format!("Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n", b.len()).as_bytes());
@@ -179,19 +230,20 @@ fn fetch(method: &str, u: &Url, ip: [u8; 4], body: Option<&[u8]>, max_body: usiz
     if let Some(b) = body {
         req.extend_from_slice(b);
     }
-    if let Err(e) = net::tcp_write(id, &req) {
-        net::tcp_close(id);
-        return Err(String::from(e));
+    if let Err(e) = conn.write(&req) {
+        conn.close();
+        return Err(e);
     }
 
     let mut raw: Vec<u8> = Vec::new();
     let mut head: Option<(usize, u16, Vec<(String, String)>)> = None;
     let (mut content_len, mut chunked): (Option<usize>, bool) = (None, false);
     let mut err: Option<String> = None;
+    let mut cut = false; // koneksi putus sebelum jawaban selesai
     let t_start = timer::ticks();
 
     loop {
-        match net::tcp_read(id, &mut raw, 6000) {
+        match conn.read(&mut raw, 6000) {
             TcpRead::Data => {}
             TcpRead::Eof => break,
             TcpRead::Timeout => {
@@ -204,6 +256,7 @@ fn fetch(method: &str, u: &Url, ip: [u8; 4], body: Option<&[u8]>, max_body: usiz
                 if head.is_none() && raw.is_empty() {
                     err = Some(String::from(e));
                 }
+                cut = true;
                 break;
             }
         }
@@ -237,7 +290,7 @@ fn fetch(method: &str, u: &Url, ip: [u8; 4], body: Option<&[u8]>, max_body: usiz
             break;
         }
     }
-    net::tcp_close(id);
+    conn.close();
     if let Some(e) = err {
         return Err(e);
     }
@@ -250,8 +303,8 @@ fn fetch(method: &str, u: &Url, ip: [u8; 4], body: Option<&[u8]>, max_body: usiz
     } else if let Some(cl) = content_len {
         body.truncate(cl);
     }
-    let truncated = body.len() > max_body;
-    if truncated {
+    let truncated = cut || body.len() > max_body;
+    if body.len() > max_body {
         body.truncate(max_body);
     }
     Ok(Response { status, headers, body, url: u.display(), truncated })

@@ -128,6 +128,10 @@ fn main() {
         cmd.arg("-drive").arg(format!("format=raw,file={bios_img},if=ide,index=0"));
     }
     cmd.args(["-m", "256M", "-vga", "std"]);
+    cmd.args(["-cpu", "qemu64,+rdrand"]);
+    if cfg!(windows) {
+    cmd.args(["-accel", "whpx,kernel-irqchip=off", "-accel", "tcg"]);
+}
     if !has("--no-net") {
         // Kartu jaringan e1000 dengan jaringan "user" bawaan QEMU (IP tamu 10.0.2.15, gateway 10.0.2.2)
         let nic = if has("--web") {

@@ -38,6 +38,7 @@ Toolchain nightly dipasang otomatis dari `rust-toolchain.toml`. Klik jendela QEM
 | Tampilan | `console`, `gfx`, `gui`, `cursor`, `splash`, `mousetest` |
 | Aplikasi | `shell`, `apps`, `editor`, `settings` |
 | Lain-lain | `rtc`, `power` |
+| Jaringan dan web | `e1000`, `net`, `http`, `httpd`, `html` |
 
 `devices.rs` tidak didaftarkan di `main.rs`; perlu dicek apakah masih dipakai.
 

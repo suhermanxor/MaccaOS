@@ -9,6 +9,10 @@ test = false
 bench = false
 
 [dependencies]
+rustls = { version = "0.23", default-features = false, features = ["tls12"] }
+rustls-rustcrypto = { version = "=0.0.2-alpha", default-features = false, features = ["alloc", "tls12"] }
+webpki-roots = "1"
+getrandom = { version = "0.2", default-features = false, features = ["rdrand"] }
 bootloader_api = "0.11"
 spin = "0.9"
 x86_64 = "0.15"

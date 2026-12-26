@@ -18,7 +18,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use spin::Mutex;
 use x86_64::instructions::interrupts::without_interrupts;
 
-const STACK_SIZE: usize = 128 * 1024;
+const STACK_SIZE: usize = 256 * 1024;
 
 #[derive(Clone, Copy, PartialEq)]
 enum State {

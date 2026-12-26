@@ -12,6 +12,7 @@ mod allocator;
 mod ahci;
 mod apps;
 mod ata;
+mod bookmarks;
 mod cursor;
 mod disk;
 mod e1000;
@@ -40,6 +41,7 @@ mod settings;
 mod shell;
 mod splash;
 mod timer;
+mod tls;
 mod usb;
 mod xhci;
 
@@ -68,6 +70,7 @@ use x86_64::VirtAddr;
 pub static BOOTLOADER_CONFIG: BootloaderConfig = {
     let mut config = BootloaderConfig::new_default();
     config.mappings.physical_memory = Some(Mapping::Dynamic);
+    config.kernel_stack_size = 512 * 1024; // handshake TLS butuh stack besar
     config
 };
 
@@ -116,8 +119,11 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     // Mouse diinisialisasi dengan polling, jadi HARUS sebelum interrupt dinyalakan
     let mouse_ok = mouse::init(info.width, info.height);
     x86_64::instructions::interrupts::enable();
+    console::with_framebuffer(|buf, info| splash::start(buf, info));
+    console::with_framebuffer(|buf, info| splash::progress(buf, info, 15));
     let (touchpad_ok, touchpad_msg) = i2c_hid::start(); // touchpad I2C-HID (kalau ada)
 
+    console::with_framebuffer(|buf, info| splash::progress(buf, info, 35));
     fs::seed(); // isi awal RAM disk (dipakai shell dan aplikasi GUI)
     // Cari disk data; kalau ada MaccaFS, isi RAM disk diganti dengan isi disk
     let (mut disk_ok, mut disk_msg) = persist::init();
@@ -127,6 +133,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         disk_ok = r.0;
         disk_msg = r.1;
     }
+    console::with_framebuffer(|buf, info| splash::progress(buf, info, 60));
     settings::load(); // zona waktu + warna aksen yang tersimpan
     let (net_ok, net_msg) = net::init(); // kartu jaringan e1000 (kalau ada)
     let net_msg = if NET_DHCP && net::available() {
@@ -136,7 +143,8 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         net_msg
     };
 
-    console::with_framebuffer(|buf, info| splash::run(buf, info));
+    console::with_framebuffer(|buf, info| splash::progress(buf, info, 100));
+    timer::sleep_ms(300);
     console::clear();
 
     // Desktop jadi tampilan default; shell teks muncul setelah keluar dari desktop.

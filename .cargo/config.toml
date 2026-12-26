@@ -1,2 +1,12 @@
 [unstable]
 bindeps = true
+
+# Kernel tidak memakai SIMD: paksa pustaka kriptografi ke versi software
+[target.x86_64-unknown-none]
+rustflags = [
+    "--cfg", "curve25519_dalek_backend=\"serial\"",
+    "--cfg", "aes_force_soft",
+    "--cfg", "polyval_force_soft",
+    "--cfg", "poly1305_force_soft",
+    "--cfg", "chacha20_force_soft",
+]

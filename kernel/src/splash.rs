@@ -1,6 +1,7 @@
 use crate::console::{Rgb, MINT, WHITE};
 use crate::{input, timer};
 use bootloader_api::info::{FrameBufferInfo, PixelFormat};
+use core::sync::atomic::{AtomicUsize, Ordering};
 use noto_sans_mono_bitmap::{get_raster, get_raster_width, FontWeight, RasterHeight};
 
 pub static LOGO: &[u8] = include_bytes!("../assets/logo.raw");
@@ -89,9 +90,13 @@ impl<'a> Screen<'a> {
     }
 }
 
-/// Splash boot: fade-in logo + progress bar. Dipanggil lewat console::with_framebuffer,
-/// setelah timer aktif.
-pub fn run(buf: &mut [u8], info: FrameBufferInfo) {
+const BAR_W: usize = 360;
+
+/// Posisi bar saat ini (0..=100).
+static PERCENT: AtomicUsize = AtomicUsize::new(0);
+
+/// Layar boot: hanya logo dan bar loading. Panggil setelah timer dan interrupt aktif.
+pub fn start(buf: &mut [u8], info: FrameBufferInfo) {
     let mut scr = Screen { buf, info };
     scr.buf.fill(0);
 
@@ -102,34 +107,19 @@ pub fn run(buf: &mut [u8], info: FrameBufferInfo) {
         scr.draw_logo(x0, y0, b);
         timer::sleep_ms(30);
     }
-    scr.draw_logo(x0, y0, 255);
+}
 
-    let bar_w = 360;
-    let bar_x = info.width.saturating_sub(bar_w) / 2;
-    let text_y = y0 + LOGO_H + 24;
-    let bar_y = text_y + 28;
-
-    let steps = [
-        "Menyiapkan memori...",
-        "Memuat modul kernel...",
-        "Memulai scheduler...",
-        "Memasang filesystem...",
-        "Selamat datang di MaccaOS",
-    ];
-
-    for (i, msg) in steps.iter().enumerate() {
-        scr.fill_rect(0, text_y, info.width, 20, (0, 0, 0));
-        let color = if i == steps.len() - 1 { MINT } else { WHITE };
-        scr.draw_text_centered(text_y, msg, color);
-
-        let from = i * 100 / steps.len();
-        let to = (i + 1) * 100 / steps.len();
-        for p in from..=to {
-            scr.draw_progress(bar_x, bar_y, bar_w, p);
-            timer::sleep_ms(10);
-        }
+/// Gerakkan bar sampai `target` persen. Panggil di antara tahap inisialisasi.
+pub fn progress(buf: &mut [u8], info: FrameBufferInfo, target: usize) {
+    let mut scr = Screen { buf, info };
+    let x = info.width.saturating_sub(BAR_W) / 2;
+    // di bawah logo, tetapi tidak keluar layar pada resolusi kecil
+    let y = (info.height.saturating_sub(LOGO_H) / 2 + LOGO_H + 40).min(info.height.saturating_sub(8));
+    for p in PERCENT.load(Ordering::Relaxed)..=target.min(100) {
+        scr.draw_progress(x, y, BAR_W, p);
+        PERCENT.store(p, Ordering::Relaxed);
+        timer::sleep_ms(5);
     }
-    timer::sleep_ms(400);
 }
 
 /// Tampilkan logo dengan fade-in, tunggu satu tombol ditekan (perintah `logo`).

@@ -1,6 +1,7 @@
 //! Aplikasi di dalam jendela GUI: Info Sistem, Berkas (file manager), Editor Teks, Pengaturan.
 //! Koordinat klik yang diterima fungsi `click` relatif terhadap pojok kiri-atas isi jendela.
 
+use crate::bookmarks;
 use crate::console::{self, Rgb, MINT, WHITE};
 use crate::editor::{Buffer, Edit};
 use crate::fs::{join, resolve, Entry, RamFs, FS};
@@ -18,6 +19,15 @@ use alloc::vec::Vec;
 
 const GRAY: Rgb = (130, 140, 140);
 const LH: i32 = 18; // tinggi baris editor
+
+// Tema Macca: gaya bawaan halaman di Peramban.
+const BR_LH: i32 = 22; // tinggi baris halaman
+const PAGE_BG: Rgb = (8, 30, 33);
+const PAGE_FG: Rgb = (224, 240, 236);
+const TEAL: Rgb = (79, 209, 197);
+const GOLD: Rgb = (230, 189, 92);
+const BAND_BG: Rgb = (14, 72, 72);
+const CODE_BG: Rgb = (4, 19, 20);
 const ROW_H: i32 = 20; // tinggi baris daftar berkas
 const LIST_Y: i32 = 56; // awal daftar berkas
 
@@ -765,6 +775,7 @@ fn layout(text: &str, cols: usize, widths: &[usize], labels: &[String]) -> Vec<V
 pub struct Browser {
     url: String,       // isi bilah alamat
     focus_url: bool,
+    url_all: bool,     // alamat terpilih semua: ketikan/tempelan menggantinya
     cur: String,       // alamat halaman yang sedang tampil
     title: String,
     history: Vec<String>,
@@ -787,6 +798,7 @@ impl Browser {
         Browser {
             url: String::from(home),
             focus_url: false,
+            url_all: false,
             cur: String::new(),
             title: String::new(),
             history: Vec::new(),
@@ -812,7 +824,7 @@ impl Browser {
 
     fn norm(s: &str) -> String {
         let t = s.trim();
-        if t.starts_with("http://") || t.starts_with("https://") {
+        if t.starts_with("http://") || t.starts_with("https://") || t.starts_with("macca:") {
             String::from(t)
         } else {
             format!("http://{}", t)
@@ -835,6 +847,10 @@ impl Browser {
             self.history.push(self.cur.clone());
         }
         self.url = full.clone();
+        if full.starts_with("macca:") {
+            self.show_local(&full);
+            return;
+        }
         self.status = format!("{} {} ...", if method == "GET" { "Memuat" } else { "Mengirim ke" }, full);
         let m = String::from(method);
         let id = sched::spawn_owned("peramban", move || {
@@ -842,6 +858,26 @@ impl Browser {
             http::store_result(r);
         });
         self.job = Some(id);
+    }
+
+    /// Halaman buatan peramban sendiri (tanpa jaringan).
+    fn show_local(&mut self, name: &str) {
+        let (title, source) = bookmarks::page(name);
+        let Ok(base) = http::parse_url("http://localhost/") else { return };
+        let p = html::render(&source, &base, true);
+        self.job = None;
+        self.cur = String::from(name);
+        self.title = String::from(title);
+        self.text = p.text;
+        self.links = p.links;
+        self.forms.clear();
+        self.fields.clear();
+        self.widths.clear();
+        self.labels.clear();
+        self.focus_field = None;
+        self.scroll = 0;
+        self.status = format!("{}  |  {} tautan", title, self.links.len());
+        self.relayout();
     }
 
     fn relayout(&mut self) {
@@ -951,6 +987,9 @@ impl Browser {
                 self.status = format!("Gagal: {}", e);
             }
             None => {
+                if (200..300).contains(&r.status) {
+                    bookmarks::visit(&self.cur, &r.title);
+                }
                 self.status = format!("HTTP {}{}  |  {} tautan", r.status, if r.truncated { " (terpotong)" } else { "" }, r.links.len());
                 self.title = r.title;
                 self.text = r.text;
@@ -1007,7 +1046,7 @@ impl Browser {
     }
 
     fn rows(bh: i32) -> usize {
-        (((bh - BR_TOP - 24) / LH).max(1)) as usize
+        (((bh - BR_TOP - 24) / BR_LH).max(1)) as usize
     }
 
     fn max_scroll(&self, rows: usize) -> usize {
@@ -1019,8 +1058,21 @@ impl Browser {
         let maxs = self.max_scroll(rows);
         match k {
             '\u{11}' => return Act::Close, // Ctrl+Q
+            '\u{4}' => {
+                // Ctrl+D: bookmark halaman ini
+                let ok = !self.cur.is_empty() && !self.cur.starts_with("macca:") && bookmarks::add(&self.cur, &self.title);
+                return Act::Notice(String::from(if ok { "Bookmark disimpan" } else { "Bookmark gagal disimpan" }));
+            }
+            '\u{2}' | '\u{5}' => {
+                // Ctrl+B: bookmark, Ctrl+E: riwayat
+                self.focus_url = false;
+                self.focus_field = None;
+                self.go(if k == '\u{2}' { "macca:bookmark" } else { "macca:riwayat" }, true);
+                return Act::Redraw;
+            }
             '\u{c}' => {
                 self.focus_url = true; // Ctrl+L
+                self.url_all = true;
                 self.focus_field = None;
                 return Act::Redraw;
             }
@@ -1030,6 +1082,23 @@ impl Browser {
             return self.field_key(fi, k);
         }
         if self.focus_url {
+            if self.url_all {
+                let paste = k == '\u{16}' && !clip_get().trim().is_empty();
+                let typed = k.is_ascii() && !k.is_control();
+                if k == '\u{18}' {
+                    clip_set(self.url.clone());
+                }
+                if paste || typed || k == '\u{8}' || k == '\u{18}' {
+                    self.url.clear();
+                    self.url_all = false;
+                    if k == '\u{8}' || k == '\u{18}' {
+                        return Act::Redraw;
+                    }
+                } else if matches!(k, input::LEFT | input::RIGHT | input::HOME | input::END) {
+                    self.url_all = false;
+                    return Act::Redraw;
+                }
+            }
             match k {
                 '\n' => {
                     let t = self.url.clone();
@@ -1042,7 +1111,7 @@ impl Browser {
                 }
                 '\u{16}' => {
                     let t = clip_get();
-                    for c in t.lines().next().unwrap_or("").chars() {
+                    for c in t.trim().lines().next().unwrap_or("").chars() {
                         if c.is_ascii() && !c.is_control() && self.url.len() < 200 {
                             self.url.push(c);
                         }
@@ -1094,22 +1163,24 @@ impl Browser {
                 let t = self.url.clone();
                 self.go(&t, true);
             } else {
+                // klik pertama memilih semua; klik berikutnya melepas pilihan
+                self.url_all = !self.focus_url;
                 self.focus_url = true;
             }
             return Act::Redraw;
         }
         self.focus_url = false;
-        if y >= BR_TOP && y < BR_TOP + rows as i32 * LH {
+        if y >= BR_TOP && y < BR_TOP + rows as i32 * BR_LH {
             if x >= bw - 18 {
                 // tombol gulir kecil di tepi kanan
                 if y < BR_TOP + 18 {
                     self.scroll = self.scroll.saturating_sub(3);
-                } else if y >= BR_TOP + rows as i32 * LH - 18 {
+                } else if y >= BR_TOP + rows as i32 * BR_LH - 18 {
                     self.scroll = (self.scroll + 3).min(maxs);
                 }
                 return Act::Redraw;
             }
-            let row = ((y - BR_TOP) / LH) as usize;
+            let row = ((y - BR_TOP) / BR_LH) as usize;
             let col = ((x - 8).max(0) / char_w() as i32) as usize;
             // cari dulu apa yang terkena klik, baru bertindak (tidak meminjam self.lines saat memanggil metode &mut self)
             let mut hit: Option<Style> = None;
@@ -1181,7 +1252,12 @@ fn draw_browser(s: &mut Surface, w: &Window, b: &Browser) {
     s.fill_i(ox + 45, oy + 7, fw - 2, 20, field_bg);
     let maxc = ((fw - 12) / cw).max(4) as usize;
     let shown = if b.url.len() > maxc { &b.url[b.url.len() - maxc..] } else { b.url.as_str() };
-    s.text_i(ox + 50, oy + 9, shown, WHITE, field_bg);
+    let selected = b.focus_url && b.url_all;
+    let url_bg = if selected { scale(acc, 45) } else { field_bg };
+    if selected {
+        s.fill_i(ox + 50, oy + 9, shown.len() as i32 * cw, 16, url_bg);
+    }
+    s.text_i(ox + 50, oy + 9, shown, WHITE, url_bg);
     if b.focus_url {
         let cx = ox + 50 + shown.len() as i32 * cw;
         s.fill_i(cx, oy + 9 + LH - 4, cw, 2, acc);
@@ -1190,35 +1266,35 @@ fn draw_browser(s: &mut Surface, w: &Window, b: &Browser) {
 
     // isi halaman
     let rows = Browser::rows(bh);
+    s.fill_i(ox, oy + BR_TOP - 4, bw, rows as i32 * BR_LH + 4, PAGE_BG);
     for r in 0..rows {
         let Some(line) = b.lines.get(b.scroll + r) else { break };
-        let y = oy + BR_TOP + r as i32 * LH;
+        let y = oy + BR_TOP + r as i32 * BR_LH;
         let mut col = 0i32;
         for sp in line {
             let x = ox + 8 + col * cw;
             let n = sp.text.chars().count() as i32;
             match sp.style {
-                Style::Normal => s.text_i(x, y, &sp.text, WHITE, BODY_BG),
+                Style::Normal => s.text_i(x, y, &sp.text, PAGE_FG, PAGE_BG),
                 Style::Title => {
-                    let band = scale(acc, 35);
-                    s.fill_i(x - 4, y - 1, n * cw + 8, LH, band);
-                    s.text_bold_i(x, y, &sp.text, WHITE, band);
+                    s.fill_i(x - 8, y - 3, n * cw + 16, BR_LH, BAND_BG);
+                    s.fill_i(x - 8, y - 3, 3, BR_LH, GOLD);
+                    s.text_bold_i(x, y, &sp.text, WHITE, BAND_BG);
                 }
                 Style::Heading => {
-                    s.text_bold_i(x, y, &sp.text, acc, BODY_BG);
-                    s.fill_i(x, y + LH - 3, n * cw, 2, scale(acc, 60));
+                    s.text_bold_i(x, y, &sp.text, TEAL, PAGE_BG);
+                    s.fill_i(x, y + 17, n * cw, 2, BAND_BG);
                 }
-                Style::Bold => s.text_bold_i(x, y, &sp.text, WHITE, BODY_BG),
+                Style::Bold => s.text_bold_i(x, y, &sp.text, WHITE, PAGE_BG),
                 Style::Code => {
-                    let bg: Rgb = (32, 40, 52);
-                    s.fill_i(x, y - 1, n * cw, LH, bg);
-                    s.text_i(x, y, &sp.text, (240, 200, 120), bg);
+                    s.fill_i(x, y - 1, n * cw, LH, CODE_BG);
+                    s.text_i(x, y, &sp.text, GOLD, CODE_BG);
                 }
-                Style::Bullet => s.fill_i(x + 1, y + 6, 5, 5, acc),
-                Style::Rule => s.fill_i(x, y + LH / 2, n * cw, 1, scale(acc, 60)),
+                Style::Bullet => s.fill_i(x + 1, y + 6, 5, 5, GOLD),
+                Style::Rule => s.fill_i(x, y + LH / 2, n * cw, 1, BAND_BG),
                 Style::Link(_) => {
-                    s.text_i(x, y, &sp.text, LINK_COLOR, BODY_BG);
-                    s.fill_i(x, y + LH - 4, n * cw, 1, LINK_COLOR);
+                    s.text_i(x, y, &sp.text, GOLD, PAGE_BG);
+                    s.fill_i(x, y + LH - 4, n * cw, 1, GOLD);
                 }
                 Style::Input(k) => {
                     let focused = b.focus_field == Some(k);

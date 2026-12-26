@@ -1,265 +1,98 @@
-<!DOCTYPE html>
-<html lang="id" class="scroll-smooth dark">
+<!doctype html>
+<html lang="id">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>VIP.AI.ID - Platform Solusi Kecerdasan Buatan Masa Depan untuk Indonesia</title>
-    <!-- Tailwind CSS CDN -->
-    <script src="https://cdn.tailwindcss.com"></script>
-    <script>
-        tailwind.config = {
-            darkMode: 'class',
-            theme: {
-                extend: {
-                    colors: {
-                        darkBg: '#080c14',
-                        cardBg: 'rgba(15, 23, 42, 0.65)',
-                        goldAccent: '#fbbf24',
-                        cyanAccent: '#06b6d4',
-                    },
-                    fontFamily: {
-                        sans: ['Inter', 'sans-serif'],
-                    }
-                }
-            }
-        }
-    </script>
-    <!-- Google Fonts Inter -->
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
-    <!-- FontAwesome for icons -->
-    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
-    <style>
-        body {
-            font-family: 'Inter', sans-serif;
-            background-color: #080c14;
-            color: #f8fafc;
-            overflow-x: hidden;
-        }
-        .glass-card {
-            background: rgba(15, 23, 42, 0.65);
-            backdrop-filter: blur(16px);
-            -webkit-backdrop-filter: blur(16px);
-            border: 1px solid rgba(255, 255, 255, 0.08);
-        }
-        .glow-gold {
-            text-shadow: 0 0 25px rgba(251, 191, 36, 0.4);
-        }
-        .glow-cyan {
-            box-shadow: 0 0 35px -5px rgba(6, 182, 212, 0.35);
-        }
-        .bg-grid-pattern {
-            background-image: radial-gradient(rgba(255, 255, 255, 0.08) 1px, transparent 1px);
-            background-size: 32px 32px;
-        }
-    </style>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MaccaOS: sistem operasi hobi berbasis Rust</title>
+<style>
+:root{color-scheme:light dark;--bg:#eef5f3;--fg:#0f2a2b;--mute:#48686a;--teal:#0b7a75;--line:#bcd5d1;--gold:#c99a2e;--scr:#082022}
+@media(prefers-color-scheme:dark){:root{--bg:#0c2224;--fg:#e4f2ef;--mute:#98bab7;--teal:#4fd1c5;--line:#21464a;--gold:#e6bd5c;--scr:#041314}}
+*{box-sizing:border-box;margin:0}
+html{scroll-behavior:smooth}
+body{background:var(--bg);color:var(--fg);font:17px/1.65 "Segoe UI",system-ui,sans-serif}
+.w{max-width:1040px;margin:auto;padding:0 22px}
+a{color:var(--teal);text-underline-offset:4px}
+:focus-visible{outline:3px solid var(--gold);outline-offset:3px}
+nav{display:flex;flex-wrap:wrap;gap:8px 22px;align-items:center;padding:20px 0}
+nav b{margin-right:auto;display:flex;gap:12px;align-items:center}
+nav b i{width:14px;height:14px;background:var(--gold);transform:rotate(45deg)}
+h1,h2,h3{font-family:Georgia,"Times New Roman",serif;line-height:1.15}
+h1{font-size:clamp(2.6rem,7vw,4.6rem);margin-bottom:18px}
+h2{font-size:clamp(1.7rem,4vw,2.3rem);margin-bottom:24px}
+.hero{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,420px),1fr));gap:44px;align-items:center;padding:48px 0 72px}
+.hero p{color:var(--mute);max-width:46ch}
+.btn{display:inline-block;margin:26px 16px 0 0;padding:11px 22px;border:2px solid var(--teal);border-radius:4px;font-weight:600;text-decoration:none}
+.btn.main{background:var(--teal);color:var(--bg)}
+.term{background:var(--scr);color:#d7f5ee;border-radius:10px;padding:20px;border-top:6px solid var(--gold);font:14px/1.6 Consolas,monospace}
+pre{font:inherit;white-space:pre-wrap;min-height:11.5em}
+.term button{font:inherit;background:none;color:#7fe3d6;border:1px solid #2c5a5e;border-radius:4px;padding:5px 14px;margin:8px 8px 0 0;cursor:pointer}
+.term button:hover{background:#123a3d}
+section{padding:56px 0;border-top:1px solid var(--line)}
+dl{display:grid;grid-template-columns:minmax(150px,240px) 1fr;gap:18px 32px}
+dt{font:600 1.2rem Georgia,serif}
+dd{color:var(--mute);max-width:62ch}
+ol{padding-left:22px;max-width:62ch}
+li{margin-bottom:10px}
+.code{background:var(--scr);color:#d7f5ee;border-radius:8px;padding:18px;overflow-x:auto;font:14px/1.7 Consolas,monospace;white-space:pre}
+footer{padding:32px 0;color:var(--mute);border-top:1px solid var(--line)}
+@media(max-width:600px){dl{grid-template-columns:1fr;gap:4px}dd{margin-bottom:18px}}
+</style>
 </head>
-<body class="bg-darkBg text-slate-100 selection:bg-cyan-500 selection:text-white">
+<body>
+<div class="w">
+<nav><b><i></i>MaccaOS</b><a href="#fitur">Fitur</a><a href="#arah">Arah</a><a href="#coba">Coba</a><a href="https://github.com/suhermanxor/MaccaOS">GitHub</a></nav>
 
-    <!-- Header / Navbar -->
-    <header class="fixed top-0 left-0 right-0 z-50 glass-card border-b border-white/10 transition-all duration-300">
-        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-20 flex items-center justify-between">
-            <div class="flex items-center space-x-3">
-                <div class="w-10 h-10 rounded-xl bg-gradient-to-tr from-amber-500 to-cyan-500 flex items-center justify-center shadow-lg shadow-cyan-500/20">
-                    <i class="fa-solid fa-crown text-slate-950 font-bold text-lg"></i>
-                </div>
-                <span class="text-xl sm:text-2xl font-extrabold tracking-wider bg-gradient-to-r from-amber-300 via-white to-cyan-400 bg-clip-text text-transparent">
-                    VIP.AI.ID
-                </span>
-            </div>
-            
-            <nav class="hidden md:flex items-center space-x-8 text-sm font-medium text-slate-300">
-                <a href="#fitur" class="hover:text-cyan-400 transition-colors">Fitur Utama</a>
-                <a href="#solusi" class="hover:text-cyan-400 transition-colors">Solusi Bisnis</a>
-                <a href="#tentang" class="hover:text-cyan-400 transition-colors">Tentang Kami</a>
-            </nav>
+<header class="hero">
+  <div>
+    <h1>Intelligence your way</h1>
+    <p>MaccaOS adalah sistem operasi hobi untuk PC x86_64, ditulis dengan Rust. Punya desktop, shell, penyimpanan file, jaringan, serta peramban dan web server buatan sendiri.</p>
+    <a class="btn main" href="#coba">Jalankan di QEMU</a><a class="btn" href="https://github.com/suhermanxor/MaccaOS">Lihat kode</a>
+  </div>
+  <div class="term">
+    <pre id="out" aria-live="polite">maccaos:/&gt; _
 
-            <div>
-                <a href="https://wa.me/6285855555322?text=Halo%2C%20saya%20ingin%20bergabung%20ke%20waitlist%20VIP.AI.ID" target="_blank" class="px-5 py-2.5 rounded-xl bg-gradient-to-r from-amber-500 to-amber-600 text-slate-950 font-bold text-sm shadow-lg shadow-amber-500/20 hover:opacity-90 transition-all transform hover:-translate-y-0.5">
-                    Gabung Waitlist
-                </a>
-            </div>
-        </div>
-    </header>
+Pilih perintah di bawah.</pre>
+    <button>help</button><button>ls /www</button><button>httpd start</button>
+    <p style="color:#8fb8b4">Simulasi di peramban, bukan MaccaOS asli.</p>
+  </div>
+</header>
 
-    <!-- Hero Section -->
-    <section class="relative pt-32 pb-20 md:pt-44 md:pb-32 bg-grid-pattern overflow-hidden">
-        <!-- Glowing background gradient spheres -->
-        <div class="absolute top-1/4 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[300px] sm:w-[600px] h-[300px] sm:h-[600px] bg-gradient-to-tr from-cyan-600/20 to-amber-500/20 rounded-full blur-3xl pointer-events-none"></div>
+<section id="fitur">
+  <h2>Apa yang sudah ada</h2>
+  <dl>
+    <dt>Desktop</dt><dd>Jendela, taskbar, pengelola berkas, editor teks, terminal, dan monitor tugas.</dd>
+    <dt>Penyimpanan</dt><dd>RAM disk berfolder yang bisa disimpan permanen lewat MaccaFS, di disk ATA, SATA, atau USB.</dd>
+    <dt>Jaringan</dt><dd>Driver Intel e1000, ARP, IPv4, ping, DHCP, DNS, dan TCP.</dd>
+    <dt>Web</dt><dd>Peramban dan server HTTP sendiri. Belum mendukung HTTPS.</dd>
+    <dt>Multitasking</dt><dd>Kooperatif: tiap tugas menyerahkan CPU secara sukarela.</dd>
+  </dl>
+</section>
 
-        <div class="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 text-center relative z-10">
-            <div class="inline-flex items-center space-x-2 px-4 py-2 rounded-full glass-card border border-cyan-500/30 text-cyan-400 text-xs sm:text-sm font-semibold mb-6 shadow-inner">
-                <span class="w-2 h-2 rounded-full bg-cyan-400 animate-pulse"></span>
-                <span>Inovasi Kecerdasan Buatan Eksklusif Indonesia</span>
-            </div>
+<section id="arah">
+  <h2>Menuju microkernel</h2>
+  <p>Saat ini MaccaOS masih monolitik. Tujuannya memisahkan driver agar satu kerusakan tidak menjatuhkan seluruh sistem. Rencananya:</p>
+  <ol>
+    <li>Menata kode per bagian dan memutus ketergantungan langsung.</li>
+    <li>Membangun user mode, syscall, dan komunikasi antarproses.</li>
+    <li>Memindahkan driver keluar dari kernel satu per satu.</li>
+  </ol>
+</section>
 
-            <h1 class="text-4xl sm:text-6xl lg:text-7xl font-extrabold tracking-tight mb-8 leading-tight">
-                Masa Depan Kecerdasan Buatan yang Dibuat Khusus untuk <span class="bg-gradient-to-r from-amber-400 via-cyan-400 to-cyan-200 bg-clip-text text-transparent glow-gold">Indonesia</span>.
-            </h1>
+<section id="coba">
+  <h2>Coba di komputer Anda</h2>
+  <p>Pasang rustup dan QEMU, lalu:</p>
+  <div class="code">git clone https://github.com/suhermanxor/maccaos
+cd maccaos
+cargo run</div>
+  <p style="margin-top:18px">Ingin ikut membantu? Baca <a href="https://github.com/suhermanxor/MaccaOS/blob/main/CONTRIBUTING.md">panduan kontributor</a>.</p>
+</section>
 
-            <p class="text-base sm:text-xl text-slate-300 max-w-3xl mx-auto mb-12 font-light leading-relaxed">
-                Akses eksklusif ke teknologi AI generasi berikutnya yang memahami konteks lokal, bahasa Nusantara, dan kebutuhan nyata industri serta institusi di Indonesia.
-            </p>
-
-            <!-- Interactive Waitlist Form connected to WhatsApp -->
-            <div id="waitlist" class="max-w-xl mx-auto">
-                <form id="waitlistForm" class="glass-card p-2 sm:p-3 rounded-2xl flex flex-col sm:flex-row gap-3 shadow-2xl glow-cyan">
-                    <input type="email" id="emailInput" placeholder="Masukkan alamat email Anda..." required
-                        class="flex-1 bg-transparent px-4 py-3.5 text-slate-100 placeholder-slate-400 focus:outline-none text-sm sm:text-base rounded-xl">
-                    <button type="submit" 
-                        class="px-8 py-3.5 rounded-xl bg-gradient-to-r from-cyan-500 to-blue-600 text-white font-bold text-sm sm:text-base hover:opacity-90 transition-all shadow-lg shadow-cyan-500/30 flex items-center justify-center space-x-2">
-                        <span>Amankan Akses</span>
-                        <i class="fa-solid fa-arrow-right text-xs"></i>
-                    </button>
-                </form>
-                <p class="text-xs text-slate-400 mt-3">⚡ Slot beta privat terbatas untuk 1.000 pendaftar pertama (Langsung terhubung ke WhatsApp).</p>
-            </div>
-        </div>
-    </section>
-
-    <!-- Features Section -->
-    <section id="fitur" class="py-24 relative bg-slate-950/40">
-        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
-            <div class="text-center max-w-3xl mx-auto mb-16">
-                <h2 class="text-xs font-bold uppercase tracking-widest text-cyan-400 mb-3">Keunggulan Platform</h2>
-                <h3 class="text-3xl sm:text-4xl font-bold tracking-tight">Mengapa Memilih VIP.AI.ID?</h3>
-            </div>
-
-            <div class="grid grid-cols-1 md:grid-cols-3 gap-8">
-                <!-- Card 1 -->
-                <div class="glass-card p-8 rounded-3xl hover:border-cyan-500/40 transition-all duration-300 group hover:-translate-y-1">
-                    <div class="w-14 h-14 rounded-2xl bg-cyan-500/10 border border-cyan-500/30 flex items-center justify-center text-cyan-400 text-2xl mb-6 group-hover:bg-cyan-500 group-hover:text-slate-950 transition-colors">
-                        <i class="fa-solid fa-language"></i>
-                    </div>
-                    <h4 class="text-xl font-bold text-slate-100 mb-3">Konteks & Bahasa Lokal</h4>
-                    <p class="text-slate-400 text-sm leading-relaxed">
-                        Dibangun dengan pemahaman mendalam terhadap ragam bahasa, budaya, kearifan lokal, dan regulasi khas Indonesia, bukan sekadar terjemahan mentah global.
-                    </p>
-                </div>
-
-                <!-- Card 2 -->
-                <div class="glass-card p-8 rounded-3xl hover:border-amber-500/40 transition-all duration-300 group hover:-translate-y-1">
-                    <div class="w-14 h-14 rounded-2xl bg-amber-500/10 border border-amber-500/30 flex items-center justify-center text-amber-400 text-2xl mb-6 group-hover:bg-amber-500 group-hover:text-slate-950 transition-colors">
-                        <i class="fa-solid fa-bolt"></i>
-                    </div>
-                    <h4 class="text-xl font-bold text-slate-100 mb-3">Performa Kelas Atas (VIP)</h4>
-                    <p class="text-slate-400 text-sm leading-relaxed">
-                        Solusi otomatisasi dan asisten AI berkecepatan tinggi yang dirancang khusus untuk mendongkrak produktivitas bisnis, institusi, dan kreator kelas atas.
-                    </p>
-                </div>
-
-                <!-- Card 3 -->
-                <div class="glass-card p-8 rounded-3xl hover:border-blue-500/40 transition-all duration-300 group hover:-translate-y-1">
-                    <div class="w-14 h-14 rounded-2xl bg-blue-500/10 border border-blue-500/30 flex items-center justify-center text-blue-400 text-2xl mb-6 group-hover:bg-blue-500 group-hover:text-slate-950 transition-colors">
-                        <i class="fa-solid fa-shield-halved"></i>
-                    </div>
-                    <h4 class="text-xl font-bold text-slate-100 mb-3">Keamanan & Kedaulatan Data</h4>
-                    <p class="text-slate-400 text-sm leading-relaxed">
-                        Komitmen penuh terhadap privasi data domestik yang selaras dengan regulasi hukum siber dan standar perlindungan data di Indonesia.
-                    </p>
-                </div>
-            </div>
-        </div>
-    </section>
-
-    <!-- Target Audience Section -->
-    <section id="solusi" class="py-24 relative">
-        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
-            <div class="text-center max-w-3xl mx-auto mb-16">
-                <h2 class="text-xs font-bold uppercase tracking-widest text-amber-400 mb-3">Ekosistem Luas</h2>
-                <h3 class="text-3xl sm:text-4xl font-bold tracking-tight">Solusi AI untuk Setiap Kebutuhan</h3>
-            </div>
-
-            <div class="grid grid-cols-1 md:grid-cols-3 gap-8">
-                <!-- Target 1 -->
-                <div class="glass-card p-8 rounded-3xl relative overflow-hidden flex flex-col justify-between">
-                    <div class="absolute -right-10 -bottom-10 w-32 h-32 bg-amber-500/5 rounded-full blur-2xl"></div>
-                    <div>
-                        <div class="inline-block p-3 rounded-xl bg-amber-500/10 text-amber-400 mb-4">
-                            <i class="fa-solid fa-store text-xl"></i>
-                        </div>
-                        <h4 class="text-xl font-bold mb-3">Bisnis & UMKM</h4>
-                        <p class="text-slate-400 text-sm leading-relaxed mb-6">
-                            Otomatisasi layanan pelanggan 24/7, pemasaran digital cerdas, dan analisis operasional bisnis menggunakan AI berbahasa Indonesia yang natural.
-                        </p>
-                    </div>
-                    <span class="text-xs font-semibold text-amber-400 flex items-center space-x-1">
-                        <span>Solusi Skala Bisnis</span> <i class="fa-solid fa-chevron-right text-[10px]"></i>
-                    </span>
-                </div>
-
-                <!-- Target 2 -->
-                <div class="glass-card p-8 rounded-3xl relative overflow-hidden flex flex-col justify-between">
-                    <div class="absolute -right-10 -bottom-10 w-32 h-32 bg-cyan-500/5 rounded-full blur-2xl"></div>
-                    <div>
-                        <div class="inline-block p-3 rounded-xl bg-cyan-500/10 text-cyan-400 mb-4">
-                            <i class="fa-solid fa-pen-nib text-xl"></i>
-                        </div>
-                        <h4 class="text-xl font-bold mb-3">Kreator & Profesional</h4>
-                        <p class="text-slate-400 text-sm leading-relaxed mb-6">
-                            Asisten cerdas untuk pembuatan konten kreatif bernuansa budaya lokal, riset pasar Indonesia, dan peningkatan produktivitas harian secara instan.
-                        </p>
-                    </div>
-                    <span class="text-xs font-semibold text-cyan-400 flex items-center space-x-1">
-                        <span>Produktivitas Maksimal</span> <i class="fa-solid fa-chevron-right text-[10px]"></i>
-                    </span>
-                </div>
-
-                <!-- Target 3 -->
-                <div class="glass-card p-8 rounded-3xl relative overflow-hidden flex flex-col justify-between">
-                    <div class="absolute -right-10 -bottom-10 w-32 h-32 bg-blue-500/5 rounded-full blur-2xl"></div>
-                    <div>
-                        <div class="inline-block p-3 rounded-xl bg-blue-500/10 text-blue-400 mb-4">
-                            <i class="fa-solid fa-code text-xl"></i>
-                        </div>
-                        <h4 class="text-xl font-bold mb-3">Pengembang & Riset</h4>
-                        <p class="text-slate-400 text-sm leading-relaxed mb-6">
-                            Akses API tingkat lanjut, dokumentasi lengkap, dan model AI fleksibel untuk membangun aplikasi cerdas masa depan berbasis ekosistem lokal.
-                        </p>
-                    </div>
-                    <span class="text-xs font-semibold text-blue-400 flex items-center space-x-1">
-                        <span>Developer API Ready</span> <i class="fa-solid fa-chevron-right text-[10px]"></i>
-                    </span>
-                </div>
-            </div>
-        </div>
-    </section>
-
-    <!-- Footer -->
-    <footer id="tentang" class="border-t border-white/10 bg-slate-950 py-12 relative z-10">
-        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex flex-col md:flex-row items-center justify-between gap-6 text-center md:text-left">
-            <div class="flex items-center space-x-3">
-                <div class="w-8 h-8 rounded-lg bg-gradient-to-tr from-amber-500 to-cyan-500 flex items-center justify-center">
-                    <i class="fa-solid fa-crown text-slate-950 font-bold text-sm"></i>
-                </div>
-                <span class="text-lg font-bold tracking-wider text-white">VIP.AI.ID</span>
-            </div>
-            
-            <p class="text-xs text-slate-400">
-                &copy; 2026 VIP.AI.ID. Seluruh hak cipta dilindungi. Platform Kecerdasan Buatan Independen untuk Indonesia.
-            </p>
-
-            <div class="flex space-x-4 text-slate-400 text-sm">
-                <a href="#" class="hover:text-cyan-400 transition-colors"><i class="fa-brands fa-x-twitter"></i></a>
-                <a href="#" class="hover:text-cyan-400 transition-colors"><i class="fa-brands fa-linkedin"></i></a>
-                <a href="#" class="hover:text-cyan-400 transition-colors"><i class="fa-brands fa-instagram"></i></a>
-            </div>
-        </div>
-    </footer>
-
-    <!-- Interactive Script to WhatsApp -->
-    <script>
-        const form = document.getElementById('waitlistForm');
-        const emailInput = document.getElementById('emailInput');
-
-        form.addEventListener('submit', function(e) {
-            e.preventDefault();
-            const email = emailInput.value.trim();
-            if(email !== '') {
-                const message = encodeURIComponent(`Halo, saya ingin mendaftar ke waitlist VIP.AI.ID menggunakan email: ${email}`);
-                const whatsappUrl = `https://wa.me/6285855555322?text=${message}`;
-                window.open(whatsappUrl, '_blank');
-            }
-        });
-    </script>
+<footer>MaccaOS, proyek sumber terbuka oleh suhermanxor.</footer>
+</div>
+<script>
+const o=document.getElementById('out');
+const r={'help':'Sistem   help clear uptime mem reboot poweroff\nFile     ls cd cat edit cp mv rm\nJaringan ifconfig ping curl web httpd','ls /www':'index.html\ntentang.html\ncatatan.txt','httpd start':'Server HTTP berjalan di port 8080.'};
+document.querySelectorAll('.term button').forEach(b=>b.onclick=()=>o.textContent='maccaos:/> '+b.textContent+'\n'+r[b.textContent]);
+</script>
 </body>
 </html>
