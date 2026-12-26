@@ -3,6 +3,7 @@
 
 use crate::bookmarks;
 use crate::image::Picture;
+use crate::css::Look;
 use crate::console::{self, Rgb, MINT, WHITE};
 use crate::editor::{Buffer, Edit};
 use crate::fs::{join, resolve, Entry, RamFs, FS};
@@ -644,16 +645,17 @@ enum Style {
 struct Span {
     text: String,
     style: Style,
+    color: usize, // indeks ke Look::list
 }
 
-fn push_char(line: &mut Vec<Span>, c: char, st: Style) {
+fn push_char(line: &mut Vec<Span>, c: char, st: Style, color: usize) {
     match line.last_mut() {
-        Some(s) if s.style == st => s.text.push(c),
-        _ => line.push(Span { text: String::from(c), style: st }),
+        Some(s) if s.style == st && s.color == color => s.text.push(c),
+        _ => line.push(Span { text: String::from(c), style: st, color }),
     }
 }
 
-fn put_word(lines: &mut Vec<Vec<Span>>, width: &mut usize, word: &mut Vec<(char, Style)>, space: bool, cols: usize) {
+fn put_word(lines: &mut Vec<Vec<Span>>, width: &mut usize, word: &mut Vec<(char, Style)>, space: bool, cols: usize, color: usize) {
     if word.is_empty() {
         return;
     }
@@ -666,7 +668,7 @@ fn put_word(lines: &mut Vec<Vec<Span>>, width: &mut usize, word: &mut Vec<(char,
         // garis bawah tautan tidak putus dan celah di antara kata ikut bisa diklik
         let prev = lines.last().and_then(|l| l.last()).map(|sp| sp.style).unwrap_or(Style::Normal);
         let st = if word.first().map(|w| w.1) == Some(prev) { prev } else { Style::Normal };
-        push_char(lines.last_mut().unwrap(), ' ', st);
+        push_char(lines.last_mut().unwrap(), ' ', st, color);
         *width += 1;
     }
     for (c, st) in word.drain(..) {
@@ -674,7 +676,7 @@ fn put_word(lines: &mut Vec<Vec<Span>>, width: &mut usize, word: &mut Vec<(char,
             lines.push(Vec::new()); // kata lebih panjang dari baris: potong
             *width = 0;
         }
-        push_char(lines.last_mut().unwrap(), c, st);
+        push_char(lines.last_mut().unwrap(), c, st, color);
         *width += 1;
     }
 }
@@ -688,6 +690,7 @@ fn layout(text: &str, cols: usize, widths: &[usize], labels: &[String], pictures
     let mut word: Vec<(char, Style)> = Vec::new();
     let (mut link, mut head) = (None::<usize>, None::<Style>);
     let (mut bold, mut code) = (false, false);
+    let mut color = 0;
     let mut it = text.chars();
     while let Some(c) = it.next() {
         match c {
@@ -714,7 +717,7 @@ fn layout(text: &str, cols: usize, widths: &[usize], labels: &[String], pictures
                     }
                 }
                 let had = !word.is_empty();
-                put_word(&mut lines, &mut width, &mut word, space, cols);
+                put_word(&mut lines, &mut width, &mut word, space, cols, color);
                 if had {
                     space = false; // kata sebelumnya sudah ditempatkan; widget menempel kecuali ada spasi di sumber
                 }
@@ -725,7 +728,7 @@ fn layout(text: &str, cols: usize, widths: &[usize], labels: &[String], pictures
                     for c in txt.chars().take(w) {
                         word.push((c, st));
                     }
-                    put_word(&mut lines, &mut width, &mut word, space, cols);
+                    put_word(&mut lines, &mut width, &mut word, space, cols, color);
                     space = false;
                 }
             }
@@ -739,11 +742,19 @@ fn layout(text: &str, cols: usize, widths: &[usize], labels: &[String], pictures
             '\u{11}' => code = false,
             '\u{13}' => {
                 if let Some(line) = lines.last_mut() {
-                    line.push(Span { text: " ".repeat(cols), style: Style::Rule });
+                    line.push(Span { text: " ".repeat(cols), style: Style::Rule, color });
                     width = cols;
                 }
             }
             '\u{14}' => word.push(('*', Style::Bullet)),
+            '\u{17}' => {
+                if !word.is_empty() {
+                    put_word(&mut lines, &mut width, &mut word, space, cols, color);
+                    space = false;
+                }
+                let n: String = it.by_ref().take_while(|&c| c != '\u{18}').collect();
+                color = n.parse().unwrap_or(0);
+            }
             '\u{15}' => {
                 let n: String = it.by_ref().take_while(|&c| c != '\u{16}').collect();
                 let Some((n, pic)) = n.parse::<usize>().ok().and_then(|n| Some((n, pictures.get(n)?))) else { continue };
@@ -751,7 +762,7 @@ fn layout(text: &str, cols: usize, widths: &[usize], labels: &[String], pictures
                     Some(img) => {
                         // gambar menempati baris-barisnya sendiri
                         for k in 0..img.h.div_ceil(BR_LH as usize) {
-                            lines.push(vec![Span { text: String::new(), style: Style::Image(n, k) }]);
+                            lines.push(vec![Span { text: String::new(), style: Style::Image(n, k), color: 0 }]);
                         }
                         lines.push(Vec::new());
                         width = 0;
@@ -761,13 +772,13 @@ fn layout(text: &str, cols: usize, widths: &[usize], labels: &[String], pictures
                 }
             }
             '\n' => {
-                put_word(&mut lines, &mut width, &mut word, space, cols);
+                put_word(&mut lines, &mut width, &mut word, space, cols, color);
                 lines.push(Vec::new());
                 width = 0;
                 space = false;
             }
             ' ' | '\t' => {
-                put_word(&mut lines, &mut width, &mut word, space, cols);
+                put_word(&mut lines, &mut width, &mut word, space, cols, color);
                 space = true;
             }
             c => {
@@ -784,7 +795,7 @@ fn layout(text: &str, cols: usize, widths: &[usize], labels: &[String], pictures
             }
         }
     }
-    put_word(&mut lines, &mut width, &mut word, space, cols);
+    put_word(&mut lines, &mut width, &mut word, space, cols, color);
     lines
 }
 
@@ -808,6 +819,7 @@ pub struct Browser {
     forms: Vec<html::FormDef>,
     fields: Vec<html::FieldDef>,
     pictures: Vec<Picture>,
+    look: Look,
     focus_field: Option<usize>,
     widths: Vec<usize>,
     labels: Vec<String>,
@@ -833,6 +845,7 @@ impl Browser {
             forms: Vec::new(),
             fields: Vec::new(),
             pictures: Vec::new(),
+            look: Look::default(),
             focus_field: None,
             widths: Vec::new(),
             labels: Vec::new(),
@@ -896,6 +909,7 @@ impl Browser {
         self.forms.clear();
         self.fields.clear();
         self.pictures.clear();
+        self.look = Look::default();
         self.widths.clear();
         self.labels.clear();
         self.focus_field = None;
@@ -1017,6 +1031,7 @@ impl Browser {
                 self.forms.clear();
                 self.fields.clear();
                 self.pictures.clear();
+                self.look = Look::default();
                 self.status = format!("Gagal: {}", e);
             }
             None => {
@@ -1029,6 +1044,7 @@ impl Browser {
                 self.links = r.links;
                 self.forms = r.forms;
                 self.fields = r.fields;
+                self.look = r.look;
                 let (sources, alts): (Vec<String>, Vec<String>) = r.images.into_iter().unzip();
                 self.pictures = alts.into_iter().map(|alt| Picture { alt, img: None }).collect();
                 if !sources.is_empty() {
@@ -1298,6 +1314,42 @@ fn field_display(f: &html::FieldDef, max: usize) -> String {
     }
 }
 
+fn luma(c: Rgb) -> i32 {
+    (c.0 as i32 * 3 + c.1 as i32 * 6 + c.2 as i32) / 10
+}
+
+/// Gambar satu potongan teks dengan warna CSS. false = biarkan penggambar biasa (gambar, formulir).
+fn draw_styled(s: &mut Surface, look: &Look, sp: &Span, x: i32, y: i32, w: i32, page_bg: Rgb) -> bool {
+    if matches!(sp.style, Style::Image(..) | Style::Input(_) | Style::Button(_)) {
+        return false;
+    }
+    let own = look.list.get(sp.color).copied().unwrap_or_default();
+    let bg = own.bg.unwrap_or(page_bg);
+    let dark = luma(bg) < 128;
+    let link = matches!(sp.style, Style::Link(_));
+    let fallback: Rgb = match (link, dark) {
+        (true, false) => (0, 0, 204),
+        (true, true) => (140, 180, 255),
+        (false, false) => (0, 0, 0),
+        (false, true) => (235, 235, 235),
+    };
+    let mut fg = own.fg.or(if link { None } else { look.page.fg }).unwrap_or(fallback);
+    if (luma(fg) - luma(bg)).abs() < 40 {
+        fg = fallback; // teks tidak akan terbaca
+    }
+    s.fill_i(x, y - 1, w, LH, bg);
+    match sp.style {
+        Style::Rule => s.fill_i(x, y + LH / 2, w, 1, (160, 160, 160)),
+        Style::Bullet => s.fill_i(x + 1, y + 6, 5, 5, fg),
+        Style::Title | Style::Heading | Style::Bold => s.text_bold_i(x, y, &sp.text, fg, bg),
+        _ => s.text_i(x, y, &sp.text, fg, bg),
+    }
+    if link || matches!(sp.style, Style::Title) {
+        s.fill_i(x, y + LH - 4, w, 1, fg);
+    }
+    true
+}
+
 fn draw_browser(s: &mut Surface, w: &Window, b: &Browser) {
     let (bw, bh) = body_dims(w);
     let (ox, oy) = (w.x + 1, w.y + TITLE_H);
@@ -1327,7 +1379,9 @@ fn draw_browser(s: &mut Surface, w: &Window, b: &Browser) {
 
     // isi halaman
     let rows = Browser::rows(bh);
-    s.fill_i(ox, oy + BR_TOP - 4, bw, rows as i32 * BR_LH + 4, PAGE_BG);
+    // halaman yang punya CSS memakai bawaan standar (putih, teks hitam); selain itu tema Macca
+    let page_bg = if b.look.styled { b.look.page.bg.unwrap_or((255, 255, 255)) } else { PAGE_BG };
+    s.fill_i(ox, oy + BR_TOP - 4, bw, rows as i32 * BR_LH + 4, page_bg);
     for r in 0..rows {
         let Some(line) = b.lines.get(b.scroll + r) else { break };
         let y = oy + BR_TOP + r as i32 * BR_LH;
@@ -1335,6 +1389,10 @@ fn draw_browser(s: &mut Surface, w: &Window, b: &Browser) {
         for sp in line {
             let x = ox + 8 + col * cw;
             let n = sp.text.chars().count() as i32;
+            if b.look.styled && draw_styled(s, &b.look, sp, x, y, n * cw, page_bg) {
+                col += n;
+                continue;
+            }
             match sp.style {
                 Style::Normal => s.text_i(x, y, &sp.text, PAGE_FG, PAGE_BG),
                 Style::Title => {

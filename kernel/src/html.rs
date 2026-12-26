@@ -3,6 +3,7 @@
 //! dan entitas (&amp; &#8217; ...) diterjemahkan ke ASCII. Masukan harus sudah ASCII (lihat `http::to_text`).
 
 use crate::http::{join_url, Url};
+use crate::css::{Colors, Look, Sheet};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -15,6 +16,7 @@ pub struct Page {
     pub fields: Vec<FieldDef>,
     /// (alamat, teks alt) tiap gambar, hanya untuk peramban GUI
     pub images: Vec<(String, String)>,
+    pub look: Look,
 }
 
 /// Satu <form>: alamat tujuan (sudah mutlak) dan metode.
@@ -214,6 +216,24 @@ pub fn render(html: &str, base: &Url, rich: bool) -> Page {
     let (mut in_pre, mut in_title) = (false, false);
     let mut i = 0;
 
+    // Warna CSS: kumpulkan semua <style> dulu, lalu lacak elemen yang sedang terbuka
+    let mut sheet = Sheet::default();
+    let mut styled = false;
+    if rich {
+        let mut from = 0;
+        while let Some(a) = lower[from..].find("<style") {
+            let Some(b) = lower[from + a..].find('>') else { break };
+            let start = from + a + b + 1;
+            let end = lower[start..].find("</style").map_or(n, |p| start + p);
+            sheet.add(&html[start..end]);
+            styled = true;
+            from = end;
+        }
+    }
+    let mut look = Look { styled: false, page: Colors::default(), list: alloc::vec![Colors::default()] };
+    let mut open: Vec<(String, usize)> = Vec::new(); // (tag, nomor warna)
+    let mut shown = 0; // nomor warna yang terakhir ditulis ke `out`
+
     while i < n {
         if html.as_bytes()[i] == b'<' {
             if lower[i..].starts_with("<!--") {
@@ -227,6 +247,36 @@ pub fn render(html: &str, base: &Url, rich: bool) -> Page {
             i = end + 1;
             let closing = tag_lower.starts_with('/');
             let name: String = tag_lower.trim_start_matches('/').chars().take_while(|c| c.is_ascii_alphanumeric()).collect();
+            if rich && closing {
+                if let Some(p) = open.iter().rposition(|(t, _)| *t == name) {
+                    open.truncate(p);
+                }
+            } else if rich && !matches!(name.as_str(), "" | "br" | "hr" | "img" | "input" | "meta" | "link" | "script" | "style") {
+                let get = |k| attr(tag_raw, k).unwrap_or_default();
+                let style = get("style");
+                styled |= !style.is_empty();
+                let own = sheet.colors(&name, &get("class"), &get("id"), &style);
+                if name == "html" || name == "body" {
+                    look.page = look.page.over(own);
+                } else {
+                    // <p> dan <li> sering tidak ditutup
+                    if matches!(name.as_str(), "p" | "li") && open.last().is_some_and(|(t, _)| *t == name) {
+                        open.pop();
+                    }
+                    let parent = open.last().map_or(0, |o| o.1);
+                    let mut idx = parent;
+                    if own != Colors::default() && look.list.len() < 4000 {
+                        let merged = look.list[parent].over(own);
+                        idx = look.list.iter().position(|c| *c == merged).unwrap_or_else(|| {
+                            look.list.push(merged);
+                            look.list.len() - 1
+                        });
+                    }
+                    if open.len() < 256 {
+                        open.push((name.clone(), idx));
+                    }
+                }
+            }
             match name.as_str() {
                 "script" | "style" if !closing => {
                     let close = format!("</{}", name);
@@ -391,6 +441,11 @@ pub fn render(html: &str, base: &Url, rich: bool) -> Page {
         } else {
             let j = html[i..].find('<').map_or(n, |p| i + p);
             let chunk = decode_entities(&html[i..j]);
+            let want = open.last().map_or(0, |o| o.1);
+            if rich && !in_title && want != shown && !chunk.trim().is_empty() {
+                out.push_str(&format!("\u{17}{}\u{18}", want));
+                shown = want;
+            }
             if in_title {
                 append_collapsed(&mut title, &chunk);
             } else if in_pre {
@@ -418,5 +473,5 @@ pub fn render(html: &str, base: &Url, rich: bool) -> Page {
         text.push_str(l);
         text.push('\n');
     }
-    Page { title: String::from(title.trim()), text: String::from(text.trim_matches('\n')), links, forms, fields, images }
+    Page { title: String::from(title.trim()), text: String::from(text.trim_matches('\n')), links, forms, fields, images, look: Look { styled, ..look } }
 }

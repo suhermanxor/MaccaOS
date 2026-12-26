@@ -3,6 +3,8 @@
 //! Perintah: `curl`, `wget`, dan `web` (penjelajah teks dengan tautan bernomor).
 
 use crate::html;
+use crate::css::Look;
+use crate::{cookies, gzip};
 use crate::net::{self, TcpRead};
 use crate::tls::Tls;
 use crate::image::{self, Image};
@@ -223,7 +225,10 @@ fn fetch(method: &str, u: &Url, ip: [u8; 4], body: Option<&[u8]>, max_body: usiz
         Conn::Plain(id)
     };
     let host_hdr = u.authority();
-    let mut req = format!("{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: MaccaOS/0.1\r\nAccept: */*\r\nConnection: close\r\n", method, u.path, host_hdr).into_bytes();
+    let mut req = format!("{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: MaccaOS/0.1\r\nAccept: */*\r\nAccept-Encoding: gzip\r\nConnection: close\r\n", method, u.path, host_hdr).into_bytes();
+    if let Some(c) = cookies::header(&u.host, &u.path, u.tls) {
+        req.extend_from_slice(format!("Cookie: {}\r\n", c).as_bytes());
+    }
     if let Some(b) = body {
         req.extend_from_slice(format!("Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n", b.len()).as_bytes());
     }
@@ -303,6 +308,17 @@ fn fetch(method: &str, u: &Url, ip: [u8; 4], body: Option<&[u8]>, max_body: usiz
         body = dechunk(&body);
     } else if let Some(cl) = content_len {
         body.truncate(cl);
+    }
+    for (_, v) in headers.iter().filter(|(k, _)| k == "set-cookie") {
+        cookies::set(&u.host, &u.path, u.tls, v);
+    }
+    let mut cut = cut;
+    if header(&headers, "content-encoding").is_some_and(|v| v.to_ascii_lowercase().contains("gzip")) && !body.is_empty() {
+        let Some((plain, short)) = gzip::gunzip(&body, max_body) else {
+            return Err(String::from("data gzip dari server rusak"));
+        };
+        body = plain;
+        cut |= short;
     }
     let truncated = cut || body.len() > max_body;
     if body.len() > max_body {
@@ -489,6 +505,7 @@ pub struct PageResult {
     pub forms: Vec<html::FormDef>,
     pub fields: Vec<html::FieldDef>,
     pub images: Vec<(String, String)>, // (alamat, alt), dimuat sesudah teks tampil
+    pub look: Look,
 }
 
 static RESULTS: Mutex<Vec<(u32, PageResult)>> = Mutex::new(Vec::new());
@@ -541,6 +558,7 @@ pub fn fetch_page_req(method: &str, url: &str, body: Option<&[u8]>) -> PageResul
         error: None,
         truncated: false,
         images: Vec::new(),
+        look: Look::default(),
         forms: Vec::new(),
         fields: Vec::new(),
     };
@@ -571,6 +589,7 @@ pub fn fetch_page_req(method: &str, url: &str, body: Option<&[u8]>) -> PageResul
                 res.forms = p.forms;
                 res.fields = p.fields;
                 res.images = p.images;
+                res.look = p.look;
             }
             Err(_) => res.text = text,
         }
