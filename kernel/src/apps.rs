@@ -2,6 +2,7 @@
 //! Koordinat klik yang diterima fungsi `click` relatif terhadap pojok kiri-atas isi jendela.
 
 use crate::bookmarks;
+use crate::image::Picture;
 use crate::console::{self, Rgb, MINT, WHITE};
 use crate::editor::{Buffer, Edit};
 use crate::fs::{join, resolve, Entry, RamFs, FS};
@@ -633,6 +634,7 @@ enum Style {
     Code,
     Bullet,
     Rule, // hr
+    Image(usize, usize), // (gambar, irisan baris ke-)
     Link(usize),
     Input(usize),  // kolom formulir (indeks ke Browser.fields)
     Button(usize), // tombol kirim
@@ -679,7 +681,7 @@ fn put_word(lines: &mut Vec<Vec<Span>>, width: &mut usize, word: &mut Vec<(char,
 
 /// Bungkus teks bermarkah (\u{1}n\u{2}..\u{3} tautan, \u{4}..\u{5} judul, \u{6}n\u{7} kolom/tombol formulir)
 /// ke baris selebar `cols`. `widths[n]` = lebar widget n (0 = tidak digambar), `labels[n]` = teks tombol (kosong = kolom isian).
-fn layout(text: &str, cols: usize, widths: &[usize], labels: &[String]) -> Vec<Vec<Span>> {
+fn layout(text: &str, cols: usize, widths: &[usize], labels: &[String], pictures: &[Picture]) -> Vec<Vec<Span>> {
     let cols = cols.max(8);
     let mut lines: Vec<Vec<Span>> = vec![Vec::new()];
     let (mut width, mut space) = (0usize, false);
@@ -742,6 +744,22 @@ fn layout(text: &str, cols: usize, widths: &[usize], labels: &[String]) -> Vec<V
                 }
             }
             '\u{14}' => word.push(('*', Style::Bullet)),
+            '\u{15}' => {
+                let n: String = it.by_ref().take_while(|&c| c != '\u{16}').collect();
+                let Some((n, pic)) = n.parse::<usize>().ok().and_then(|n| Some((n, pictures.get(n)?))) else { continue };
+                match &pic.img {
+                    Some(img) => {
+                        // gambar menempati baris-barisnya sendiri
+                        for k in 0..img.h.div_ceil(BR_LH as usize) {
+                            lines.push(vec![Span { text: String::new(), style: Style::Image(n, k) }]);
+                        }
+                        lines.push(Vec::new());
+                        width = 0;
+                        space = false;
+                    }
+                    None => word.extend(format!("[gambar:{}]", pic.alt).chars().map(|c| (c, Style::Normal))),
+                }
+            }
             '\n' => {
                 put_word(&mut lines, &mut width, &mut word, space, cols);
                 lines.push(Vec::new());
@@ -788,6 +806,7 @@ pub struct Browser {
     status: String,
     forms: Vec<html::FormDef>,
     fields: Vec<html::FieldDef>,
+    pictures: Vec<Picture>,
     focus_field: Option<usize>,
     widths: Vec<usize>,
     labels: Vec<String>,
@@ -811,6 +830,7 @@ impl Browser {
             status: String::from("Siap"),
             forms: Vec::new(),
             fields: Vec::new(),
+            pictures: Vec::new(),
             focus_field: None,
             widths: Vec::new(),
             labels: Vec::new(),
@@ -872,6 +892,7 @@ impl Browser {
         self.links = p.links;
         self.forms.clear();
         self.fields.clear();
+        self.pictures.clear();
         self.widths.clear();
         self.labels.clear();
         self.focus_field = None;
@@ -881,7 +902,7 @@ impl Browser {
     }
 
     fn relayout(&mut self) {
-        self.lines = layout(&self.text, self.cols, &self.widths, &self.labels);
+        self.lines = layout(&self.text, self.cols, &self.widths, &self.labels, &self.pictures);
     }
 
     /// Kirim formulir milik kolom `fi`. `clicked` = tombol `fi` yang ditekan; kalau tidak (Enter di kolom isian),
@@ -984,6 +1005,7 @@ impl Browser {
                 self.links.clear();
                 self.forms.clear();
                 self.fields.clear();
+                self.pictures.clear();
                 self.status = format!("Gagal: {}", e);
             }
             None => {
@@ -996,6 +1018,7 @@ impl Browser {
                 self.links = r.links;
                 self.forms = r.forms;
                 self.fields = r.fields;
+                self.pictures = r.pictures;
             }
         }
         self.widths = self.fields.iter().map(|f| match f.kind {
@@ -1291,6 +1314,17 @@ fn draw_browser(s: &mut Surface, w: &Window, b: &Browser) {
                     s.text_i(x, y, &sp.text, GOLD, CODE_BG);
                 }
                 Style::Bullet => s.fill_i(x + 1, y + 6, 5, 5, GOLD),
+                Style::Image(i, k) => {
+                    if let Some(img) = b.pictures.get(i).and_then(|p| p.img.as_ref()) {
+                        let top = k * BR_LH as usize;
+                        for row in top..(top + BR_LH as usize).min(img.h) {
+                            for col in 0..img.w.min((bw - 28).max(0) as usize) {
+                                let p = &img.rgb[(row * img.w + col) * 3..];
+                                s.fill_i(x + col as i32, y + (row - top) as i32, 1, 1, (p[0], p[1], p[2]));
+                            }
+                        }
+                    }
+                }
                 Style::Rule => s.fill_i(x, y + LH / 2, n * cw, 1, BAND_BG),
                 Style::Link(_) => {
                     s.text_i(x, y, &sp.text, GOLD, PAGE_BG);

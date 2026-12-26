@@ -25,6 +25,7 @@ mod html;
 mod http;
 mod httpd;
 mod i2c_hid;
+mod image;
 mod input;
 mod interrupts;
 mod memory;

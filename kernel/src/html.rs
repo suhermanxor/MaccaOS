@@ -13,6 +13,8 @@ pub struct Page {
     pub links: Vec<String>,
     pub forms: Vec<FormDef>,
     pub fields: Vec<FieldDef>,
+    /// (alamat, teks alt) tiap gambar, hanya untuk peramban GUI
+    pub images: Vec<(String, String)>,
 }
 
 /// Satu <form>: alamat tujuan (sudah mutlak) dan metode.
@@ -200,6 +202,7 @@ fn append_collapsed(out: &mut String, s: &str) {
 ///   \u{1}<n>\u{2} teks tautan \u{3}   dan   \u{4} judul \u{5}
 pub fn render(html: &str, base: &Url, rich: bool) -> Page {
     let lower = html.to_ascii_lowercase();
+    let mut images: Vec<(String, String)> = Vec::new();
     let n = html.len();
     let mut out = String::new();
     let mut title = String::new();
@@ -371,8 +374,16 @@ pub fn render(html: &str, base: &Url, rich: bool) -> Page {
                     }
                 }
                 "img" => {
-                    if let Some(alt) = attr(tag_raw, "alt").filter(|a| !a.is_empty()) {
-                        out.push_str(&format!("[gambar: {}]", decode_entities(&alt)));
+                    let alt = attr(tag_raw, "alt").map(|a| decode_entities(&a)).unwrap_or_default();
+                    let src = attr(tag_raw, "src").and_then(|s| join_url(base, &decode_entities(&s)));
+                    match src {
+                        // penanda \u{15}n\u{16}; maksimal 6 gambar per halaman
+                        Some(src) if rich && images.len() < 6 => {
+                            out.push_str(&format!("\u{15}{}\u{16}", images.len()));
+                            images.push((src, alt));
+                        }
+                        _ if !alt.is_empty() => out.push_str(&format!("[gambar: {}]", alt)),
+                        _ => {}
                     }
                 }
                 _ => {}
@@ -407,5 +418,5 @@ pub fn render(html: &str, base: &Url, rich: bool) -> Page {
         text.push_str(l);
         text.push('\n');
     }
-    Page { title: String::from(title.trim()), text: String::from(text.trim_matches('\n')), links, forms, fields }
+    Page { title: String::from(title.trim()), text: String::from(text.trim_matches('\n')), links, forms, fields, images }
 }
